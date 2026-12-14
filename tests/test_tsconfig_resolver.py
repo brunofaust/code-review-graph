@@ -1115,13 +1115,13 @@ class TestRepositoryContainment:
         assert result == str(target.resolve())
 
     @pytest.mark.parametrize(
-        ("base_url", "replacement"),
+        ("tsconfig_base_url", "replacement"),
         [("../outside", "*"), (".", "../outside/*")],
     )
     def test_escaping_base_url_or_path_is_refused(
         self,
         tmp_path,
-        base_url,
+        tsconfig_base_url,
         replacement,
     ):
         repo = tmp_path / "repo"
@@ -1135,7 +1135,7 @@ class TestRepositoryContainment:
             repo,
             "tsconfig.json",
             {"@escape/*": [replacement]},
-            base_url=base_url,
+            base_url=tsconfig_base_url,
         )
 
         result = TsconfigResolver(repo).resolve_alias("@escape/secret", str(importer))

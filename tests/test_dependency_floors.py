@@ -26,7 +26,8 @@ def _project() -> dict:
 
 def _declared_floors() -> dict[str, str]:
     floors = {}
-    for dependency in _project()["dependencies"]:
+    # The fork moves the MCP server runtime to the `server` extra; its floors are pinned too.
+    for dependency in [*_project()["dependencies"], *_project()["optional-dependencies"]["server"]]:
         requirement = dependency.split(";", 1)[0].strip()
         match = re.fullmatch(r"([A-Za-z0-9._-]+)>=([^,]+),<.+", requirement)
         assert match, f"{dependency!r} must declare a floor and an upper bound"
