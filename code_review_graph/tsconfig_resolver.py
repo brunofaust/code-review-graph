@@ -1,8 +1,10 @@
 """TypeScript tsconfig.json / jsconfig.json path alias resolver.
 
 Resolves TypeScript path aliases (e.g., ``@/ -> src/``) declared in
-``compilerOptions.paths`` so that ``IMPORTS_FROM`` edges can point to
-real file paths instead of raw alias strings. Plain-JS projects (Vue,
+``compilerOptions.paths``, and non-relative specifiers against
+``compilerOptions.baseUrl`` when no ``paths`` pattern matches them, so that
+``IMPORTS_FROM`` edges can point to real file paths instead of raw alias
+strings. Plain-JS projects (Vue,
 Nuxt, Vite) declare the same aliases in ``jsconfig.json``, which shares
 the ``compilerOptions`` schema, so it is handled by the same parser.
 """
@@ -13,9 +15,6 @@ import json
 import logging
 import os
 import re
-import stat
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -35,130 +34,11 @@ _PROBE_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".vue", ".mts", ".cts"]
 _TSCONFIG_NAMES = ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"]
 
 
-def _path_is_within(path: Path, root: Path) -> bool:
-    """Return whether a lexically normalized path is inside the repository root."""
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
-
-
-def _lexical_absolute(path: Path) -> Path:
-    """Normalize a path without querying filesystem components."""
-    return Path(os.path.abspath(os.path.normpath(os.fspath(path))))
-
-
-def _safe_lexical_path(path: Path, root: Path) -> Optional[Path]:
-    """Return a lexically contained path without querying the filesystem."""
-    normalized = _lexical_absolute(path)
-    return normalized if _path_is_within(normalized, root) else None
-
-
-@contextmanager
-def _open_repo_path(
-    path: Path,
-    root: Path,
-    *,
-    directory: bool = False,
-) -> Iterator[Optional[int]]:
-    """Open a contained path component-by-component without following symlinks."""
-    normalized = _safe_lexical_path(path, root)
-    nofollow = getattr(os, "O_NOFOLLOW", None)
-    directory_flag = getattr(os, "O_DIRECTORY", None)
-    if normalized is None or nofollow is None or directory_flag is None:
-        yield None
-        return
-
-    close_on_exec = getattr(os, "O_CLOEXEC", 0)
-    directory_flags = os.O_RDONLY | nofollow | directory_flag | close_on_exec
-    file_flags = os.O_RDONLY | nofollow | close_on_exec
-    opened: list[int] = []
-    try:
-        current_fd = os.open(root, directory_flags)
-        opened.append(current_fd)
-        parts = normalized.relative_to(root).parts
-        for part in parts[:-1]:
-            current_fd = os.open(part, directory_flags, dir_fd=current_fd)
-            opened.append(current_fd)
-        if parts:
-            target_flags = directory_flags if directory else file_flags
-            target_fd = os.open(parts[-1], target_flags, dir_fd=current_fd)
-            opened.append(target_fd)
-        else:
-            target_fd = current_fd
-    except OSError:
-        target_fd = None
-    try:
-        yield target_fd
-    finally:
-        for fd in reversed(opened):
-            try:
-                os.close(fd)
-            except OSError as exc:
-                logger.debug("TsconfigResolver: cannot close descriptor %s: %s", fd, exc)
-
-
-def _read_repo_text(path: Path, root: Path) -> Optional[str]:
-    """Read a regular file through a descriptor rooted at the repository."""
-    with _open_repo_path(path, root) as fd:
-        if fd is None or not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        chunks: list[bytes] = []
-        while chunk := os.read(fd, 64 * 1024):
-            chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8", errors="replace")
-
-
-def _probe_regular_file(path: Path, root: Path) -> Optional[Path]:
-    """Return a lexical file identity after descriptor-relative verification."""
-    normalized = _safe_lexical_path(path, root)
-    if normalized is None:
-        return None
-    with _open_repo_path(normalized, root) as fd:
-        if fd is None or not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-    return normalized
-
-
-def _probe_directory(path: Path, root: Path) -> Optional[Path]:
-    """Return a lexical directory identity after descriptor-relative verification."""
-    normalized = _safe_lexical_path(path, root)
-    if normalized is None:
-        return None
-    with _open_repo_path(normalized, root, directory=True) as fd:
-        if fd is None or not stat.S_ISDIR(os.fstat(fd).st_mode):
-            return None
-    return normalized
-
-
 class TsconfigResolver:
-    """Resolve TypeScript path aliases within an explicit repository boundary."""
+    """Resolves TypeScript path aliases (e.g., @/ -> src/) using tsconfig.json."""
 
-    def __init__(self, repo_root: Optional[Path] = None) -> None:
-        self._repo_root = Path(repo_root).resolve() if repo_root is not None else None
+    def __init__(self) -> None:
         self._cache: dict[str, Optional[dict]] = {}
-
-    @property
-    def repo_root(self) -> Optional[Path]:
-        """Return the immutable repository containment boundary."""
-        return self._repo_root
-
-    def _contained_path(self, path: Path) -> Optional[Path]:
-        """Return a safe lexical path within the repository boundary."""
-        if self._repo_root is None:
-            logger.warning(
-                "TsconfigResolver: refusing %s because no repo_root boundary was set",
-                path,
-            )
-            return None
-        safe_path = _safe_lexical_path(path, self._repo_root)
-        if safe_path is None:
-            logger.warning(
-                "TsconfigResolver: refusing path outside repository root: %s",
-                _lexical_absolute(path),
-            )
-        return safe_path
 
     # ------------------------------------------------------------------
     # Public API
@@ -171,22 +51,50 @@ class TsconfigResolver:
             if config is None:
                 return None
 
-            base_url: Optional[str] = config.get("baseUrl")
             paths: dict[str, list[str]] = config.get("paths", {})
-            tsconfig_dir: str = config.get("_tsconfig_dir", "")
+            if paths:
+                # Like tsc: ``paths`` resolve against ``baseUrl`` when the extends
+                # chain sets one, otherwise against the config that declared
+                # ``paths``. Both anchors are fixed by _resolve_extends() where
+                # they were declared, not where the nearest config sits.
+                anchor: str = (
+                    config.get("_base_url_dir")
+                    or config.get("_paths_dir")
+                    or config.get("_tsconfig_dir", "")
+                )
+                resolved = self._match_and_probe(import_str, paths, Path(anchor))
+                # tsc stops at a pattern that matched, even when no target exists.
+                if resolved or any(_match_pattern(p, import_str) is not None for p in paths):
+                    return resolved
 
-            if not paths:
-                return None
-
-            base_dir = self._contained_path(Path(tsconfig_dir) / (base_url or ""))
-            if base_dir is None:
-                return None
-            return self._match_and_probe(import_str, paths, base_dir)
+            # Like tsc, a specifier no paths pattern matched resolves against baseUrl.
+            base_url_dir: Optional[str] = config.get("_base_url_dir")
+            if base_url_dir and _stays_under_base_url(import_str):
+                joined = os.path.normpath(Path(base_url_dir) / import_str)
+                found = _probe_path(Path(joined).resolve())
+                return str(found) if found else None
+            return None
         except (OSError, ValueError, TypeError):
             logger.debug(
                 "TsconfigResolver: unexpected error for %s", file_path, exc_info=True,
             )
             return None
+
+    def keeps_empty_imports(self, file_path: str) -> bool:
+        """Whether tsc keeps an import whose names are all ``type`` ones.
+
+        It is then emitted as ``import {} from "./b"``, which still loads ``b``.
+        """
+        try:
+            config = self._load_tsconfig_for_file(file_path)
+        except (OSError, ValueError):
+            return False
+        options = config.get("compilerOptions") if config else None
+        if not isinstance(options, dict):
+            return False
+        return options.get("verbatimModuleSyntax") is True or options.get(
+            "importsNotUsedAsValues",
+        ) in ("preserve", "error")
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -194,9 +102,7 @@ class TsconfigResolver:
 
     def _load_tsconfig_for_file(self, file_path: str) -> Optional[dict]:
         """Find and load tsconfig.json for the given file."""
-        start_dir = self._contained_path(Path(file_path).parent)
-        if start_dir is None:
-            return None
+        start_dir = Path(file_path).parent.resolve()
         current = start_dir
         visited: list[str] = []
 
@@ -211,59 +117,49 @@ class TsconfigResolver:
             visited.append(dir_str)
 
             for name in _TSCONFIG_NAMES:
-                candidate = self._contained_path(current / name)
-                if candidate is not None:
+                candidate = current / name
+                if candidate.is_file():
                     config = self._parse_tsconfig(candidate)
-                else:
-                    config = None
-                if config is not None:
                     config["_tsconfig_dir"] = dir_str
                     for visited_dir in visited:
                         self._cache[visited_dir] = config
                     return config
 
             parent = current.parent
-            if parent == current or current == self._repo_root:
+            if parent == current:
                 for visited_dir in visited:
                     self._cache[visited_dir] = None
                 return None
             current = parent
 
-    def _parse_tsconfig(self, tsconfig_path: Path) -> Optional[dict]:
+    def _parse_tsconfig(self, tsconfig_path: Path) -> dict:
         """Parse a tsconfig.json file (supports JSONC comments)."""
-        if self._repo_root is None:
-            return None
-        contained_tsconfig = self._contained_path(tsconfig_path)
-        if contained_tsconfig is None:
-            return None
-        raw = _read_repo_text(contained_tsconfig, self._repo_root)
-        if raw is None:
-            return None
         seen: set[str] = set()
-        return self._resolve_extends(contained_tsconfig, seen, raw)
+        return self._resolve_extends(tsconfig_path, seen)
 
-    def _resolve_extends(
-        self,
-        tsconfig_path: Path,
-        seen: set[str],
-        raw: Optional[str] = None,
-    ) -> dict:
-        """Recursively resolve the tsconfig extends chain."""
-        if self._repo_root is None:
-            return {}
-        contained_tsconfig = self._contained_path(tsconfig_path)
-        if contained_tsconfig is None:
-            return {}
-        tsconfig_path = contained_tsconfig
-        canonical = str(tsconfig_path)
+    def _resolve_extends(self, tsconfig_path: Path, seen: set[str]) -> dict:
+        """Recursively resolve the tsconfig extends chain.
+
+        ``baseUrl`` and ``paths`` are relative to the config file that declares
+        them, so a root ``tsconfig.base.json`` extended from ``apps/api/`` still
+        maps ``libs/*`` to ``<root>/libs/*``. The absolute anchors are kept in
+        ``_base_url_dir`` and ``_paths_dir`` and inherited unchanged until a
+        config down the chain declares its own; ``"baseUrl": null`` unsets the
+        inherited ``baseUrl``. As in tsc, a config is located by the path it was
+        opened through, normalized without following symlinks, so a base config
+        reached through a symlink anchors where the link sits.
+        """
+        # By the path it was opened through, like its anchors: two symlinks to
+        # one file resolve a relative ``extends`` from different directories.
+        canonical = os.path.abspath(tsconfig_path)
         if canonical in seen:
             logger.debug("TsconfigResolver: cycle detected at %s", canonical)
             return {}
         seen = seen | {canonical}
 
-        if raw is None:
-            raw = _read_repo_text(tsconfig_path, self._repo_root)
-        if raw is None:
+        try:
+            raw = tsconfig_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
             logger.debug("TsconfigResolver: cannot read %s", tsconfig_path)
             return {}
 
@@ -278,17 +174,28 @@ class TsconfigResolver:
 
         extends: Optional[str] = data.get("extends")
         if extends and isinstance(extends, str) and extends.startswith("."):
-            parent_path = tsconfig_path.parent / extends
+            parent_path = Path(os.path.abspath(tsconfig_path.parent / extends))
             if not parent_path.suffix:
                 parent_path = parent_path.with_suffix(".json")
-            contained_parent = self._contained_path(parent_path)
-            if contained_parent is not None:
-                parent_config = self._resolve_extends(contained_parent, seen)
+            if parent_path.is_file():
+                parent_config = self._resolve_extends(parent_path, seen)
                 parent_opts = parent_config.get("compilerOptions", {})
                 result.setdefault("compilerOptions", {}).update(parent_opts)
+                for anchor in ("_base_url_dir", "_paths_dir"):
+                    if anchor in parent_config:
+                        result[anchor] = parent_config[anchor]
 
         child_opts: dict = data.get("compilerOptions", {})
         result.setdefault("compilerOptions", {}).update(child_opts)
+        if isinstance(child_opts, dict):
+            config_dir = os.path.abspath(tsconfig_path.parent)
+            base_url = child_opts.get("baseUrl")
+            if isinstance(base_url, str):
+                result["_base_url_dir"] = os.path.normpath(os.path.join(config_dir, base_url))
+            elif base_url is None and "baseUrl" in child_opts:
+                result.pop("_base_url_dir", None)
+            if "paths" in child_opts:
+                result["_paths_dir"] = config_dir
 
         compiler_options = result.get("compilerOptions", {})
         if "baseUrl" in compiler_options:
@@ -370,10 +277,11 @@ class TsconfigResolver:
                 else:
                     mapped = replacement
 
-                candidate_base = self._contained_path(base_dir / mapped)
-                if candidate_base is None:
-                    continue
-                found = _probe_path(candidate_base, self._repo_root)
+                # Normalized before it is resolved, as tsc does: a ``..`` climbs
+                # from the anchor as written, not from where a symlink in it
+                # leads.
+                candidate_base = Path(os.path.normpath(base_dir / mapped)).resolve()
+                found = _probe_path(candidate_base)
                 if found:
                     return str(found)
 
@@ -398,23 +306,22 @@ def _match_pattern(pattern: str, import_str: str) -> Optional[str]:
     return import_str[len(prefix):end]
 
 
-def _probe_path(base: Path, repo_root: Optional[Path]) -> Optional[Path]:
-    """Probe a path only after each candidate is contained in the repository."""
-    if repo_root is None:
-        return None
+def _stays_under_base_url(import_str: str) -> bool:
+    """Whether joining *import_str* to baseUrl cannot leave baseUrl."""
+    return not os.path.isabs(import_str) and ".." not in re.split(r"[\\/]", import_str)
 
-    def contained_file(candidate: Path) -> Optional[Path]:
-        return _probe_regular_file(candidate, repo_root)
 
-    if found := contained_file(base):
-        return found
+def _probe_path(base: Path) -> Optional[Path]:
+    """Probe base and base + extensions for an existing file."""
+    if base.is_file():
+        return base
     for ext in _PROBE_EXTENSIONS:
         candidate = base.with_suffix(ext) if not base.suffix else Path(str(base) + ext)
-        if found := contained_file(candidate):
-            return found
-    safe_base = _probe_directory(base, repo_root)
-    if safe_base is not None:
+        if candidate.is_file():
+            return candidate
+    if base.is_dir():
         for ext in _PROBE_EXTENSIONS:
-            if found := contained_file(safe_base / f"index{ext}"):
-                return found
+            candidate = base / f"index{ext}"
+            if candidate.is_file():
+                return candidate
     return None
