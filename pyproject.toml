@@ -27,6 +27,27 @@ classifiers = [
 dependencies = [
     # The floors are the oldest direct versions exercised by CI; see
     # .github/workflows/ci.yml and .github/requirements-minimum.txt.
+    "tree-sitter>=0.26.0,<1",
+    "tree-sitter-language-pack>=1,<3",
+    # 6.0.2 is the first release with wheels for every supported Python; 6.0
+    # fails to build from source on Python 3.12 and newer.
+    "pyyaml>=6.0.2,<7",
+    "networkx>=3.2,<4",
+    "tomli>=2.0.0,<3; python_version < '3.11'",
+]
+
+[project.urls]
+Homepage = "https://code-review-graph.com"
+Repository = "https://github.com/tirth8205/code-review-graph"
+Documentation = "https://github.com/tirth8205/code-review-graph/blob/main/docs/INDEX.md"
+Changelog = "https://github.com/tirth8205/code-review-graph/blob/main/CHANGELOG.md"
+Issues = "https://github.com/tirth8205/code-review-graph/issues"
+
+[project.optional-dependencies]
+# MCP server, CLI and watch-mode runtime. Library consumers (parser, graph,
+# incremental, changes, analysis) need none of these. No console scripts are
+# installed; run the server from source with this extra.
+server = [
     "mcp>=1.29.0,<3",
     # fastmcp >=3.2.4 is required for Message-based prompts and includes the
     # CVE-2025-62800/62801/66416 fixes. 4.x is tested: it brings the mcp SDK
@@ -39,28 +60,8 @@ dependencies = [
     # asyncio's smaller default executor. A direct import gets a direct
     # dependency rather than relying on fastmcp to keep pulling it in.
     "anyio>=4.8.0,<5",
-    "tree-sitter>=0.26.0,<1",
-    "tree-sitter-language-pack>=0.13.0,<1",
-    # 6.0.2 is the first release with wheels for every supported Python; 6.0
-    # fails to build from source on Python 3.12 and newer.
-    "pyyaml>=6.0.2,<7",
-    "networkx>=3.2,<4",
     "watchdog>=4.0.0,<7",
-    "tomli>=2.0.0,<3; python_version < '3.11'",
 ]
-
-[project.urls]
-Homepage = "https://code-review-graph.com"
-Repository = "https://github.com/tirth8205/code-review-graph"
-Documentation = "https://github.com/tirth8205/code-review-graph/blob/main/docs/INDEX.md"
-Changelog = "https://github.com/tirth8205/code-review-graph/blob/main/CHANGELOG.md"
-Issues = "https://github.com/tirth8205/code-review-graph/issues"
-
-[project.scripts]
-code-review-graph = "code_review_graph.cli:main"
-crg-daemon = "code_review_graph.daemon_cli:main"
-
-[project.optional-dependencies]
 embeddings = [
     "sentence-transformers>=3.0.0,<7",
     "numpy>=1.26,<3",
@@ -79,6 +80,7 @@ wiki = [
     "ollama>=0.1.0",
 ]
 all = [
+    "code-review-graph[server]",
     "code-review-graph[embeddings]",
     "code-review-graph[google-embeddings]",
     "code-review-graph[communities]",
@@ -90,6 +92,8 @@ enrichment = [
     "jedi>=0.19.2",
 ]
 dev = [
+    # CI installs `.[dev]` and the suite exercises the MCP server and watch mode.
+    "code-review-graph[server]",
     "mypy>=1.10,<3",
     # Optional at runtime (the "embeddings" extra pulls it in), but
     # EmbeddingStore.search() has a numpy path the test job has to exercise.

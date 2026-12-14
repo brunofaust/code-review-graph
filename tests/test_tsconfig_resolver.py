@@ -25,9 +25,74 @@ def _write_config(root: Path, name: str, paths: dict, base_url: str = ".") -> No
     )
 
 
+def _guard_external_os_access(repo: Path, monkeypatch):
+    """Fail if resolver path handling asks the OS about anything outside repo."""
+    original_lstat = os.lstat
+    original_readlink = os.readlink
+    original_stat = os.stat
+    readlink_calls: list[Path] = []
+
+    def checked_path(raw_path) -> Path:
+        path = Path(os.path.abspath(os.fspath(raw_path)))
+        assert path == repo or repo in path.parents, f"external filesystem probe: {path}"
+        return path
+
+    def guarded_lstat(path, *args, **kwargs):
+        checked_path(path)
+        return original_lstat(path, *args, **kwargs)
+
+    def guarded_readlink(path, *args, **kwargs):
+        readlink_calls.append(checked_path(path))
+        return original_readlink(path, *args, **kwargs)
+
+    def guarded_stat(path, *args, **kwargs):
+        checked_path(path)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", guarded_lstat)
+    monkeypatch.setattr(os, "readlink", guarded_readlink)
+    monkeypatch.setattr(os, "stat", guarded_stat)
+    return readlink_calls
+
+
+def _swap_after_path_precheck(target: Path, replacement: Path, monkeypatch, lstat_count: int):
+    """Replace target after legacy lstat or descriptor fstat verification."""
+    original_lstat = os.lstat
+    original_fstat = os.fstat
+    target_identity = original_lstat(target)
+    state = {"lstats": 0, "swapped": False}
+
+    def swap() -> None:
+        target.unlink()
+        target.symlink_to(replacement)
+        state["swapped"] = True
+
+    def racing_lstat(path, *args, **kwargs):
+        result = original_lstat(path, *args, **kwargs)
+        if Path(path) == target and not state["swapped"]:
+            state["lstats"] += 1
+            if state["lstats"] == lstat_count:
+                swap()
+        return result
+
+    def racing_fstat(fd):
+        result = original_fstat(fd)
+        if (
+            not state["swapped"]
+            and result.st_dev == target_identity.st_dev
+            and result.st_ino == target_identity.st_ino
+        ):
+            swap()
+        return result
+
+    monkeypatch.setattr(os, "lstat", racing_lstat)
+    monkeypatch.setattr(os, "fstat", racing_fstat)
+    return state
+
+
 class TestTsconfigResolver:
     def setup_method(self):
-        self.resolver = TsconfigResolver()
+        self.resolver = TsconfigResolver(FIXTURES)
 
     def test_strip_jsonc_comments(self):
         text = '{\n  // comment\n  "key": "value" /* block */\n}'
@@ -74,13 +139,10 @@ class TestTsconfigResolver:
 class TestJsconfigResolution:
     """Regression tests for issue #776: jsconfig.json path aliases."""
 
-    def setup_method(self):
-        self.resolver = TsconfigResolver()
-
     def test_jsconfig_only_project_resolves_alias(self):
         """A plain-JS project declaring aliases only in jsconfig.json resolves them."""
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             _write_config(root, "jsconfig.json", {"@/*": ["src/*"]})
             target = root / "src" / "composables" / "useThing.js"
             target.parent.mkdir(parents=True)
@@ -88,14 +150,14 @@ class TestJsconfigResolution:
             importer = root / "src" / "App.vue"
             importer.write_text("import '@/composables/useThing'\n", encoding="utf-8")
 
-            result = self.resolver.resolve_alias("@/composables/useThing", str(importer))
+            result = TsconfigResolver(root).resolve_alias("@/composables/useThing", str(importer))
             assert result is not None
             assert Path(result) == target.resolve()
 
     def test_tsconfig_wins_over_jsconfig_in_same_dir(self):
         """When both configs exist in a directory, tsconfig.json takes precedence."""
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             _write_config(root, "tsconfig.json", {"@/*": ["ts_src/*"]})
             _write_config(root, "jsconfig.json", {"@/*": ["js_src/*"]})
             ts_target = root / "ts_src" / "mod.ts"
@@ -107,14 +169,14 @@ class TestJsconfigResolution:
             importer = root / "main.ts"
             importer.write_text("import { x } from '@/mod'\n", encoding="utf-8")
 
-            result = self.resolver.resolve_alias("@/mod", str(importer))
+            result = TsconfigResolver(root).resolve_alias("@/mod", str(importer))
             assert result is not None
             assert Path(result) == ts_target.resolve()
 
     def test_jsconfig_with_jsonc_comments_and_extends(self):
         """jsconfig files support JSONC comments and relative extends chains."""
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             (root / "jsconfig.base.json").write_text(
                 '{\n'
                 '  // shared aliases\n'
@@ -135,16 +197,13 @@ class TestJsconfigResolution:
             importer = root / "src" / "app.js"
             importer.write_text("import { u } from '@/util'\n", encoding="utf-8")
 
-            result = self.resolver.resolve_alias("@/util", str(importer))
+            result = TsconfigResolver(root).resolve_alias("@/util", str(importer))
             assert result is not None
             assert Path(result) == target.resolve()
 
 
 class TestBaseUrlResolution:
     """Non-relative specifiers resolve against baseUrl, as tsc resolves them."""
-
-    def setup_method(self):
-        self.resolver = TsconfigResolver()
 
     def _project(self, root: Path, compiler_options: dict) -> Path:
         (root / "tsconfig.json").write_text(
@@ -158,26 +217,26 @@ class TestBaseUrlResolution:
     def test_base_url_without_paths_resolves(self, tmp_path):
         target = self._project(tmp_path, {"baseUrl": "./"})
         importer = tmp_path / "src" / "app.ts"
-        result = self.resolver.resolve_alias("src/lib/util", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("src/lib/util", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
     def test_base_url_resolves_when_no_paths_pattern_matches(self, tmp_path):
         target = self._project(tmp_path, {"baseUrl": ".", "paths": {"@/*": ["src/*"]}})
         importer = tmp_path / "src" / "app.ts"
-        result = self.resolver.resolve_alias("src/lib/util", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("src/lib/util", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
     def test_base_url_leaves_packages_unresolved(self, tmp_path):
         self._project(tmp_path, {"baseUrl": "./"})
         importer = tmp_path / "src" / "app.ts"
-        assert self.resolver.resolve_alias("react", str(importer)) is None
+        assert TsconfigResolver(tmp_path).resolve_alias("react", str(importer)) is None
 
     def test_no_base_url_and_no_paths_returns_none(self, tmp_path):
         self._project(tmp_path, {"strict": True})
         importer = tmp_path / "src" / "app.ts"
-        assert self.resolver.resolve_alias("src/lib/util", str(importer)) is None
+        assert TsconfigResolver(tmp_path).resolve_alias("src/lib/util", str(importer)) is None
 
     def test_matched_pattern_stops_before_base_url(self, tmp_path):
         # tsc stops at a pattern that matched, so ``config`` is the npm package
@@ -187,17 +246,17 @@ class TestBaseUrlResolution:
         local.parent.mkdir()
         local.write_text("export const config = 1;\n", encoding="utf-8")
         importer = tmp_path / "src" / "app.ts"
-        assert self.resolver.resolve_alias("config", str(importer)) is None
+        assert TsconfigResolver(tmp_path).resolve_alias("config", str(importer)) is None
 
     def test_matched_pattern_with_a_missing_target_stops_before_base_url(self, tmp_path):
         self._project(tmp_path, {"baseUrl": ".", "paths": {"src/lib/*": ["missing/*"]}})
         importer = tmp_path / "src" / "app.ts"
-        assert self.resolver.resolve_alias("src/lib/util", str(importer)) is None
+        assert TsconfigResolver(tmp_path).resolve_alias("src/lib/util", str(importer)) is None
 
     def test_empty_base_url_is_the_config_directory(self, tmp_path):
         target = self._project(tmp_path, {"baseUrl": ""})
         importer = tmp_path / "src" / "app.ts"
-        result = self.resolver.resolve_alias("src/lib/util", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("src/lib/util", str(importer))
         assert result == str(target.resolve())
 
     def test_inherited_base_url_resolves_from_the_config_declaring_it(self, tmp_path):
@@ -212,7 +271,7 @@ class TestBaseUrlResolution:
             json.dumps({"extends": "../../tsconfig.base.json"}), encoding="utf-8",
         )
         importer = app / "main.ts"
-        result = self.resolver.resolve_alias("src/lib/util", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("src/lib/util", str(importer))
         assert result == str(target.resolve())
 
     @pytest.mark.parametrize("escape", ["absolute", "dotdot"])
@@ -225,7 +284,7 @@ class TestBaseUrlResolution:
         outside.write_text("export const secret = 1;\n", encoding="utf-8")
         spec = str(outside) if escape == "absolute" else "src/../../other/secret"
         importer = root / "src" / "app.ts"
-        assert self.resolver.resolve_alias(spec, str(importer)) is None
+        assert TsconfigResolver(tmp_path).resolve_alias(spec, str(importer)) is None
 
     def test_specifier_into_an_ignored_directory_keeps_the_bare_edge(self, tmp_path):
         self._project(tmp_path, {"baseUrl": "."})
@@ -278,7 +337,7 @@ class TestExtendsAnchoring:
         })
         importer = self._app_config(tmp_path, {"outDir": "../../dist/apps/api"})
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -288,7 +347,7 @@ class TestExtendsAnchoring:
         })
         importer = self._app_config(tmp_path, {})
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -302,7 +361,7 @@ class TestExtendsAnchoring:
             "paths": {"@acme/shared": ["../../libs/shared/src/index.ts"]},
         })
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -316,7 +375,7 @@ class TestExtendsAnchoring:
         local.write_text("export const helper = 1;\n", encoding="utf-8")
         importer = self._app_config(tmp_path, {"baseUrl": "src"})
 
-        result = TsconfigResolver().resolve_alias("@acme/local/helper", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/local/helper", str(importer))
         assert result is not None
         assert Path(result) == local.resolve()
 
@@ -329,7 +388,7 @@ def test_resolve_alias_probes_mts_and_cts(tmp_path):
     (lib / "legacy.cts").write_text("module.exports = {};\n", encoding="utf-8")
     importer = tmp_path / "src" / "app.ts"
     importer.write_text("", encoding="utf-8")
-    resolver = TsconfigResolver()
+    resolver = TsconfigResolver(tmp_path)
     util = resolver.resolve_alias("@lib/util", str(importer))
     legacy = resolver.resolve_alias("@lib/legacy", str(importer))
     assert util is not None and util.endswith("util.mts")
@@ -379,7 +438,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -399,7 +458,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -413,7 +472,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == shared.resolve()
 
@@ -426,7 +485,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -443,7 +502,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == local.resolve()
 
@@ -458,7 +517,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        assert TsconfigResolver().resolve_alias("@acme/shared", str(importer)) is None
+        assert TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer)) is None
 
     def test_inherited_wildcards_probe_extensions_and_directory_index(self, tmp_path):
         button = _write_source(tmp_path / "libs" / "ui" / "src" / "Button.tsx")
@@ -473,7 +532,7 @@ class TestExtendsAnchoringEdgeCases:
             "extends": "../../tsconfig.base.json",
         })
         importer = _write_source(tmp_path / "apps" / "web" / "src" / "page.tsx")
-        resolver = TsconfigResolver()
+        resolver = TsconfigResolver(tmp_path)
 
         assert resolver.resolve_alias("@acme/ui/Button", str(importer)) == str(button.resolve())
         assert resolver.resolve_alias("@acme/data", str(importer)) == str(data.resolve())
@@ -493,7 +552,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(root / "apps" / "wéb app" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/ünï", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/ünï", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -507,7 +566,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "site" / "src" / "App.vue")
 
-        result = TsconfigResolver().resolve_alias("~utils", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("~utils", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -525,7 +584,7 @@ class TestExtendsAnchoringEdgeCases:
             _write_json(tmp_path / app / "tsconfig.json", {"extends": extends})
             importers.append(_write_source(tmp_path / app / "src" / "main.ts"))
 
-        resolver = TsconfigResolver()
+        resolver = TsconfigResolver(tmp_path)
         for _ in range(2):
             for importer in importers:
                 result = resolver.resolve_alias("@acme/shared", str(importer))
@@ -548,7 +607,7 @@ class TestExtendsAnchoringEdgeCases:
             "compilerOptions": {"paths": {"@app/*": ["./src/*"]}},
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
-        resolver = TsconfigResolver()
+        resolver = TsconfigResolver(tmp_path)
 
         assert resolver.resolve_alias("@app/util", str(importer)) == str(util.resolve())
         # Array-form and package extends are out of scope (#1110), so the
@@ -566,7 +625,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -578,7 +637,7 @@ class TestExtendsAnchoringEdgeCases:
             "compilerOptions": {"paths": {"@app/*": ["./src/*"]}},
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
-        resolver = TsconfigResolver()
+        resolver = TsconfigResolver(tmp_path)
 
         assert resolver.resolve_alias("@app/util", str(importer)) == str(util.resolve())
         assert resolver.resolve_alias("@acme/shared", str(importer)) is None
@@ -598,7 +657,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -618,7 +677,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         # tsc rejects these options (``"baseUrl": null`` is different: it
         # unsets the inherited value, see TestExtendsAnchoringMatchesTsc). The
         # resolver must not crash and must not point anywhere but the target.
@@ -640,7 +699,7 @@ class TestExtendsAnchoringEdgeCases:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result is not None
         assert Path(result) == target.resolve()
 
@@ -719,7 +778,7 @@ class TestExtendsAnchoringMatchesTsc:
             "extends": "../../tsconfig.base.json",
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
-        resolver = TsconfigResolver()
+        resolver = TsconfigResolver(tmp_path)
 
         assert resolver.resolve_alias("libs/shared/src", str(importer)) == str(
             target.resolve()
@@ -744,7 +803,7 @@ class TestExtendsAnchoringMatchesTsc:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
         assert result == str(local.resolve())
 
     def test_two_bases_with_the_same_alias_stay_separate_in_one_resolver(
@@ -768,7 +827,7 @@ class TestExtendsAnchoringMatchesTsc:
         })
         api = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
         old = _write_source(tmp_path / "legacy" / "apps" / "old" / "src" / "main.ts")
-        resolver = TsconfigResolver()
+        resolver = TsconfigResolver(tmp_path)
 
         for _ in range(2):
             assert resolver.resolve_alias("@acme/shared", str(api)) == str(
@@ -782,7 +841,7 @@ class TestExtendsAnchoringMatchesTsc:
         {"baseUrl": ".", "paths": {"@app/*": ["src/*"]}},
         {"paths": {"@app/*": ["./src/*"]}},
     ], ids=["baseUrl", "paths-only"])
-    def test_symlinked_base_config_anchors_at_the_link_not_its_target(
+    def test_symlinked_base_config_is_not_read(
         self, tmp_path, shared_options,
     ):
         # tsc anchors baseUrl/paths at the path it opened the extended config
@@ -803,14 +862,15 @@ class TestExtendsAnchoringMatchesTsc:
         util = _write_source(tmp_path / "apps" / "api" / "src" / "util.ts")
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@app/util", str(importer))
-        assert result == str(util.resolve())
+        result = TsconfigResolver(tmp_path).resolve_alias("@app/util", str(importer))
+        # The fork reads no config through a symlink (BD-2016), so the alias stays bare.
+        assert result is None
 
     @pytest.mark.parametrize("shared_options", [
         {"baseUrl": "..", "paths": {"@app/*": ["src/*"]}},
         {"paths": {"@app/*": ["../src/*"]}},
     ], ids=["baseUrl", "paths-only"])
-    def test_base_config_in_a_symlinked_directory_climbs_from_the_link(
+    def test_base_config_in_a_symlinked_directory_is_not_read(
         self, tmp_path, shared_options,
     ):
         # tsc normalizes ``..`` lexically, so it climbs out of the directory the
@@ -832,8 +892,9 @@ class TestExtendsAnchoringMatchesTsc:
         util = _write_source(tmp_path / "apps" / "api" / "src" / "util.ts")
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@app/util", str(importer))
-        assert result == str(util.resolve())
+        result = TsconfigResolver(tmp_path).resolve_alias("@app/util", str(importer))
+        # The fork reads no config through a symlink (BD-2016), so the alias stays bare.
+        assert result is None
 
     def test_child_null_base_url_unsets_the_inherited_base_url(self, tmp_path):
         # tsc treats ``null`` in an extending config as "unset the inherited
@@ -849,10 +910,10 @@ class TestExtendsAnchoringMatchesTsc:
         })
         importer = _write_source(tmp_path / "apps" / "api" / "src" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@x/foo", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@x/foo", str(importer))
         assert result == str(target.resolve())
 
-    def test_two_symlinks_to_one_config_do_not_cut_the_chain_short(self, tmp_path):
+    def test_symlinked_configs_in_an_extends_chain_are_not_read(self, tmp_path):
         # Both links read the same file, but its ``../base.json`` means a different
         # file from each, so the chain is finite and reaches the root config.
         target = _write_source(tmp_path / "libs" / "shared" / "src" / "index.ts")
@@ -869,8 +930,9 @@ class TestExtendsAnchoringMatchesTsc:
         _write_json(tmp_path / "apps" / "tsconfig.json", {"extends": "../one/two/base.json"})
         importer = _write_source(tmp_path / "apps" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@acme/shared", str(importer))
-        assert result == str(target.resolve())
+        result = TsconfigResolver(tmp_path).resolve_alias("@acme/shared", str(importer))
+        # The fork reads no config through a symlink (BD-2016), so the alias stays bare.
+        assert result is None
 
     def test_a_symlink_that_loops_back_still_terminates(self, tmp_path):
         (tmp_path / "a").mkdir()
@@ -885,5 +947,355 @@ class TestExtendsAnchoringMatchesTsc:
         local = _write_source(tmp_path / "a" / "x.ts")
         importer = _write_source(tmp_path / "a" / "main.ts")
 
-        result = TsconfigResolver().resolve_alias("@x", str(importer))
+        result = TsconfigResolver(tmp_path).resolve_alias("@x", str(importer))
         assert result == str(local.resolve())
+
+
+class TestRepositoryContainment:
+    @pytest.mark.parametrize("config_name", ["tsconfig.json", "jsconfig.json"])
+    def test_config_swap_after_precheck_reads_verified_inode(
+        self,
+        tmp_path,
+        monkeypatch,
+        config_name,
+    ):
+        repo = tmp_path / "repo"
+        outside = tmp_path / "outside"
+        repo.mkdir()
+        outside.mkdir()
+        importer = repo / "app.ts"
+        importer.write_text("import '@/secret'\n", encoding="utf-8")
+        _write_config(repo, config_name, {"@/*": ["safe/*"]})
+        external_config = outside / config_name
+        _write_config(outside, config_name, {"@/*": ["evil/*"]})
+        safe_target = repo / "safe" / "secret.ts"
+        evil_target = repo / "evil" / "secret.ts"
+        safe_target.parent.mkdir()
+        evil_target.parent.mkdir()
+        safe_target.write_text("export const safe = 1\n", encoding="utf-8")
+        evil_target.write_text("export const evil = 1\n", encoding="utf-8")
+
+        with monkeypatch.context() as context:
+            state = _swap_after_path_precheck(
+                repo / config_name,
+                external_config,
+                context,
+                lstat_count=2,
+            )
+            result = TsconfigResolver(repo).resolve_alias("@/secret", str(importer))
+
+        assert state["swapped"]
+        assert result == str(safe_target)
+
+    def test_extends_swap_after_precheck_reads_verified_inode(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        outside = tmp_path / "outside"
+        repo.mkdir()
+        outside.mkdir()
+        importer = repo / "app.ts"
+        importer.write_text("import '@/secret'\n", encoding="utf-8")
+        (repo / "tsconfig.json").write_text(
+            json.dumps({"extends": "./base.json", "compilerOptions": {}}),
+            encoding="utf-8",
+        )
+        _write_config(repo, "base.json", {"@/*": ["safe/*"]})
+        _write_config(outside, "base.json", {"@/*": ["evil/*"]})
+        safe_target = repo / "safe" / "secret.ts"
+        evil_target = repo / "evil" / "secret.ts"
+        safe_target.parent.mkdir()
+        evil_target.parent.mkdir()
+        safe_target.write_text("export const safe = 1\n", encoding="utf-8")
+        evil_target.write_text("export const evil = 1\n", encoding="utf-8")
+
+        with monkeypatch.context() as context:
+            state = _swap_after_path_precheck(
+                repo / "base.json",
+                outside / "base.json",
+                context,
+                lstat_count=2,
+            )
+            result = TsconfigResolver(repo).resolve_alias("@/secret", str(importer))
+
+        assert state["swapped"]
+        assert result == str(safe_target)
+
+    def test_alias_swap_after_precheck_has_no_path_reprobe(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        outside = tmp_path / "outside"
+        repo.mkdir()
+        outside.mkdir()
+        importer = repo / "app.ts"
+        importer.write_text("import '@/secret'\n", encoding="utf-8")
+        _write_config(repo, "tsconfig.json", {"@/*": ["src/*"]})
+        target = repo / "src" / "secret.ts"
+        target.parent.mkdir()
+        target.write_text("export const safe = 1\n", encoding="utf-8")
+        external_target = outside / "secret.ts"
+        external_target.write_text("export const evil = 1\n", encoding="utf-8")
+        original_is_file = Path.is_file
+
+        with monkeypatch.context() as context:
+            state = _swap_after_path_precheck(target, external_target, context, lstat_count=1)
+
+            def guarded_is_file(path):
+                assert not (Path(path) == target and state["swapped"]), (
+                    "alias pathname was re-probed after verification"
+                )
+                return original_is_file(path)
+
+            context.setattr(Path, "is_file", guarded_is_file)
+            result = TsconfigResolver(repo).resolve_alias("@/secret", str(importer))
+
+        assert state["swapped"]
+        assert result == str(target)
+
+    @pytest.mark.parametrize(
+        "attack",
+        ["file_path", "base_url", "paths", "extends", "symlink"],
+    )
+    def test_zero_external_os_access(self, tmp_path, monkeypatch, attack):
+        repo = tmp_path / "repo"
+        outside = tmp_path / "outside"
+        repo.mkdir()
+        outside.mkdir()
+        importer = (outside if attack == "file_path" else repo) / "app.ts"
+        importer.write_text("import '@/secret'\n", encoding="utf-8")
+        outside_target = outside / "secret.ts"
+        outside_target.write_text("export const secret = 1\n", encoding="utf-8")
+
+        if attack == "file_path":
+            _write_config(repo, "tsconfig.json", {"@/*": ["src/*"]})
+        elif attack == "base_url":
+            _write_config(repo, "tsconfig.json", {"@/*": ["*"]}, "../outside")
+        elif attack == "paths":
+            _write_config(repo, "tsconfig.json", {"@/*": ["../outside/*"]})
+        elif attack == "extends":
+            (outside / "base.json").write_text(
+                json.dumps({"compilerOptions": {"paths": {"@/*": ["*"]}}}),
+                encoding="utf-8",
+            )
+            (repo / "tsconfig.json").write_text(
+                json.dumps({"extends": "../outside/base.json", "compilerOptions": {}}),
+                encoding="utf-8",
+            )
+        else:
+            _write_config(repo, "tsconfig.json", {"@/*": ["src/*"]})
+            source_dir = repo / "src"
+            source_dir.mkdir()
+            (source_dir / "secret.ts").symlink_to(outside_target)
+
+        resolver = TsconfigResolver(repo)
+        with monkeypatch.context() as context:
+            readlink_calls = _guard_external_os_access(repo, context)
+            result = resolver.resolve_alias("@/secret", str(importer))
+
+        assert result is None
+        assert readlink_calls == []
+
+    def test_missing_boundary_fails_closed(self, tmp_path):
+        importer = tmp_path / "src" / "app.ts"
+        importer.parent.mkdir()
+        importer.write_text("import '@/target'\n", encoding="utf-8")
+        _write_config(tmp_path, "tsconfig.json", {"@/*": ["src/*"]})
+        target = tmp_path / "src" / "target.ts"
+        target.write_text("export const target = 1\n", encoding="utf-8")
+
+        assert TsconfigResolver().resolve_alias("@/target", str(importer)) is None
+
+    def test_contained_alias_resolves(self, tmp_path):
+        importer = tmp_path / "src" / "app.ts"
+        importer.parent.mkdir()
+        importer.write_text("import '@/target'\n", encoding="utf-8")
+        _write_config(tmp_path, "tsconfig.json", {"@/*": ["src/*"]})
+        target = tmp_path / "src" / "target.ts"
+        target.write_text("export const target = 1\n", encoding="utf-8")
+
+        result = TsconfigResolver(tmp_path).resolve_alias("@/target", str(importer))
+
+        assert result == str(target.resolve())
+
+    @pytest.mark.parametrize(
+        ("base_url", "replacement"),
+        [("../outside", "*"), (".", "../outside/*")],
+    )
+    def test_escaping_base_url_or_path_is_refused(
+        self,
+        tmp_path,
+        base_url,
+        replacement,
+    ):
+        repo = tmp_path / "repo"
+        outside = tmp_path / "outside"
+        repo.mkdir()
+        outside.mkdir()
+        importer = repo / "app.ts"
+        importer.write_text("import '@escape/secret'\n", encoding="utf-8")
+        (outside / "secret.ts").write_text("export const secret = 1\n", encoding="utf-8")
+        _write_config(
+            repo,
+            "tsconfig.json",
+            {"@escape/*": [replacement]},
+            base_url=base_url,
+        )
+
+        result = TsconfigResolver(repo).resolve_alias("@escape/secret", str(importer))
+
+        assert result is None
+
+    def test_escaping_extends_is_refused(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        outside_config = tmp_path / "outside.json"
+        outside_config.write_text(
+            json.dumps({"compilerOptions": {"paths": {"@/*": ["repo/src/*"]}}}),
+            encoding="utf-8",
+        )
+        (repo / "tsconfig.json").write_text(
+            json.dumps({"extends": "../outside.json", "compilerOptions": {}}),
+            encoding="utf-8",
+        )
+        importer = repo / "app.ts"
+        importer.write_text("import '@/target'\n", encoding="utf-8")
+        target = repo / "src" / "target.ts"
+        target.parent.mkdir()
+        target.write_text("export const target = 1\n", encoding="utf-8")
+
+        assert TsconfigResolver(repo).resolve_alias("@/target", str(importer)) is None
+
+    def test_no_outside_filesystem_probe_occurs(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        outside = tmp_path / "outside"
+        repo.mkdir()
+        outside.mkdir()
+        importer = repo / "app.ts"
+        importer.write_text("import '@escape/secret'\n", encoding="utf-8")
+        _write_config(repo, "tsconfig.json", {"@escape/*": ["../outside/*"]})
+        original_is_file = Path.is_file
+        original_is_dir = Path.is_dir
+        original_read_text = Path.read_text
+
+        def assert_contained(path, operation):
+            resolved = path.resolve()
+            assert resolved == repo or repo in resolved.parents, (
+                f"{operation} probed outside repository: {resolved}"
+            )
+
+        def guarded_is_file(path):
+            assert_contained(path, "is_file")
+            return original_is_file(path)
+
+        def guarded_is_dir(path):
+            assert_contained(path, "is_dir")
+            return original_is_dir(path)
+
+        def guarded_read_text(path, *args, **kwargs):
+            assert_contained(path, "read_text")
+            return original_read_text(path, *args, **kwargs)
+
+        with monkeypatch.context() as context:
+            context.setattr(Path, "is_file", guarded_is_file)
+            context.setattr(Path, "is_dir", guarded_is_dir)
+            context.setattr(Path, "read_text", guarded_read_text)
+            result = TsconfigResolver(repo).resolve_alias("@escape/secret", str(importer))
+
+        assert result is None
+
+    def test_no_outside_extends_probe_occurs(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        outside_config = tmp_path / "outside.json"
+        outside_config.write_text(
+            json.dumps({"compilerOptions": {"paths": {"@/*": ["src/*"]}}}),
+            encoding="utf-8",
+        )
+        (repo / "tsconfig.json").write_text(
+            json.dumps({"extends": "../outside.json", "compilerOptions": {}}),
+            encoding="utf-8",
+        )
+        importer = repo / "app.ts"
+        importer.write_text("import '@/target'\n", encoding="utf-8")
+        original_is_file = Path.is_file
+        original_read_text = Path.read_text
+
+        def assert_contained(path, operation):
+            resolved = path.resolve()
+            assert resolved == repo or repo in resolved.parents, (
+                f"{operation} probed outside repository: {resolved}"
+            )
+
+        def guarded_is_file(path):
+            assert_contained(path, "is_file")
+            return original_is_file(path)
+
+        def guarded_read_text(path, *args, **kwargs):
+            assert_contained(path, "read_text")
+            return original_read_text(path, *args, **kwargs)
+
+        with monkeypatch.context() as context:
+            context.setattr(Path, "is_file", guarded_is_file)
+            context.setattr(Path, "read_text", guarded_read_text)
+            result = TsconfigResolver(repo).resolve_alias("@/target", str(importer))
+
+        assert result is None
+
+    def test_symlinked_alias_target_outside_repository_is_refused(self, tmp_path):
+        repo = tmp_path / "repo"
+        outside = tmp_path / "outside"
+        repo.mkdir()
+        outside.mkdir()
+        importer = repo / "app.ts"
+        importer.write_text("import '@/secret'\n", encoding="utf-8")
+        _write_config(repo, "tsconfig.json", {"@/*": ["src/*"]})
+        outside_target = outside / "secret.ts"
+        outside_target.write_text("export const secret = 1\n", encoding="utf-8")
+        source_dir = repo / "src"
+        source_dir.mkdir()
+        (source_dir / "secret.ts").symlink_to(outside_target)
+
+        result = TsconfigResolver(repo).resolve_alias("@/secret", str(importer))
+
+        assert result is None
+
+    def test_code_parser_threads_repository_boundary(self, tmp_path):
+        parser = CodeParser(repo_root=tmp_path)
+
+        assert parser._tsconfig_resolver.repo_root == tmp_path.resolve()
+
+
+class TestRepositoryContainmentOfInheritedAnchors:
+    """The v2.4.0 anchors and baseUrl fallback stay inside the repository too."""
+
+    @pytest.mark.parametrize("specifier", ["secret", "@/secret"])
+    @pytest.mark.parametrize("options", [
+        {"baseUrl": "../../outside"},
+        {"baseUrl": "../../outside", "paths": {"@/*": ["*"]}},
+    ])
+    def test_inherited_base_url_outside_the_repository_is_refused(
+        self, tmp_path, monkeypatch, options, specifier,
+    ):
+        repo = tmp_path / "repo"
+        _write_source(tmp_path / "outside" / "secret.ts")
+        _write_json(repo / "config" / "base.json", {"compilerOptions": options})
+        _write_json(repo / "tsconfig.json", {"extends": "./config/base.json"})
+        importer = _write_source(repo / "app.ts")
+        resolver = TsconfigResolver(repo)
+
+        with monkeypatch.context() as context:
+            readlink_calls = _guard_external_os_access(repo, context)
+            result = resolver.resolve_alias(specifier, str(importer))
+
+        assert result is None
+        assert readlink_calls == []
+
+    def test_base_url_fallback_refuses_a_symlink_out_of_the_repository(self, tmp_path):
+        repo = tmp_path / "repo"
+        outside = _write_source(tmp_path / "outside" / "secret.ts")
+        _write_json(repo / "tsconfig.json", {"compilerOptions": {"baseUrl": "."}})
+        importer = _write_source(repo / "app.ts")
+        (repo / "secret.ts").symlink_to(outside)
+        (repo / "linked").symlink_to(outside.parent, target_is_directory=True)
+        resolver = TsconfigResolver(repo)
+
+        assert resolver.resolve_alias("secret", str(importer)) is None
+        assert resolver.resolve_alias("linked/secret", str(importer)) is None
+

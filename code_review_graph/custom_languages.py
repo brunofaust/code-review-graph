@@ -328,11 +328,13 @@ def _validate_entry(
 
     # Probe the grammar last (it is the expensive check).  Parser objects
     # themselves are created lazily by CodeParser._get_parser.
+    unavailable: tuple[type[Exception], ...] = (LookupError, ValueError, ImportError, OSError)
     try:
         import tree_sitter_language_pack as _tslp
 
+        unavailable = (*unavailable, _tslp.Error)
         globals().setdefault("tslp", _tslp).get_language(grammar)  # type: ignore[arg-type]
-    except (LookupError, ValueError, ImportError, OSError) as exc:
+    except unavailable as exc:
         logger.warning(
             "%s: custom language %r: grammar %r is not available in "
             "tree_sitter_language_pack (%s) — skipping",
