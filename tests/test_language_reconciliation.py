@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import tree_sitter
 
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import CodeParser
@@ -154,8 +155,8 @@ def _has_verilog_parser() -> bool:
     try:
         import tree_sitter_language_pack as tslp
 
-        tslp.get_parser("verilog")
-    except (ImportError, LookupError):
+        tree_sitter.Parser(tslp.get_language("verilog"))
+    except (ImportError, LookupError, tslp.Error):
         return False
     return True
 

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+import tree_sitter
 
 from code_review_graph.graph import GraphStore
 from code_review_graph.parser import CodeParser
@@ -595,9 +596,9 @@ class TestHhParsing:
 def _has_csharp_parser():
     try:
         import tree_sitter_language_pack as tslp
-        tslp.get_parser("csharp")
+        tree_sitter.Parser(tslp.get_language("csharp"))
         return True
-    except (LookupError, ImportError):
+    except (LookupError, ImportError, tslp.Error):
         return False
 
 
@@ -4304,9 +4305,9 @@ class TestKafkaParsing:
 def _has_verilog_parser():
     try:
         import tree_sitter_language_pack as tslp
-        tslp.get_parser("verilog")
+        tree_sitter.Parser(tslp.get_language("verilog"))
         return True
-    except (LookupError, ImportError):
+    except (LookupError, ImportError, tslp.Error):
         return False
 
 

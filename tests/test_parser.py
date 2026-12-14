@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+import tree_sitter
 
 from code_review_graph.graph import GraphStore
 from code_review_graph.incremental import full_build
@@ -2004,7 +2005,7 @@ class TestDeadGuardHelpers:
         """Parse *source* and return (root, source_bytes)."""
         import tree_sitter_language_pack as tsp
 
-        tree = tsp.get_parser(lang).parse(source)
+        tree = tree_sitter.Parser(tsp.get_language(lang)).parse(source)
         return tree.root_node, source
 
     @staticmethod
