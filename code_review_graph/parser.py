@@ -1934,6 +1934,22 @@ _TEST_ANNOTATIONS = frozenset({
     "rstest", "rstest::rstest", "proptest",
 })
 
+
+
+def _rust_attribute_text(item) -> str:
+    """``#[tokio::test]`` -> ``tokio::test`` (also ``#![...]``)."""
+    text = item.text.decode("utf-8", errors="replace").strip()
+    if text.startswith("#!["):
+        inner = text[3:].rstrip()
+    elif text.startswith("#["):
+        inner = text[2:].rstrip()
+    else:
+        inner = text
+    if inner.endswith("]"):
+        inner = inner[:-1]
+    return inner.strip()
+
+
 # Spring stereotype annotations that mark classes as managed beans
 _SPRING_STEREOTYPE_ANNOTATIONS = frozenset({
     "Component", "Service", "Repository", "Controller", "RestController",
@@ -14472,6 +14488,13 @@ class CodeParser:
         should skip generic recursion. Returns False to let generic
         recursion continue (e.g. unknown / line_comment children).
         """
+        if node_type in self._ZIG_SNAKE_DISPATCH:
+            return self._ZIG_SNAKE_DISPATCH[node_type](
+                self, child, source, language, file_path, nodes, edges,
+                enclosing_class, enclosing_func,
+                import_map, defined_names, _depth,
+            )
+
         if node_type == "TestDecl":
             return self._handle_zig_test_decl(
                 child, source, language, file_path, nodes, edges,
@@ -14534,7 +14557,24 @@ class CodeParser:
                 break
         if not name:
             return False
+        self._emit_zig_function(
+            decl, name, body_block, language, file_path, nodes, edges,
+            enclosing_class,
+        )
+        return True
 
+    def _emit_zig_function(
+        self,
+        decl,
+        name: str,
+        body_block,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+    ) -> None:
+        """Function/Test node + CONTAINS edge + the body's call sites."""
         is_test = _is_test_function(name, file_path, repo_root=self._repo_root)
         kind = "Test" if is_test else "Function"
         qualified = self._qualify(name, file_path, enclosing_class)
@@ -14566,7 +14606,147 @@ class CodeParser:
             self._extract_zig_calls_in_subtree(
                 body_block, file_path, edges, enclosing_class, name,
             )
+
+    # tree-sitter-language-pack 2.x renamed the Zig grammar's nodes to
+    # snake_case: function_declaration, variable_declaration (RHS
+    # builtin_function @import / struct_declaration ...), test_declaration,
+    # call_expression. 1.x's PascalCase handlers above stay for that pack.
+    _ZIG_SNAKE_CONTAINERS = {
+        "struct_declaration": "struct",
+        "union_declaration": "union",
+        "enum_declaration": "enum",
+        "opaque_declaration": "opaque",
+    }
+
+    @staticmethod
+    def _zig_first_identifier(node) -> Optional[str]:
+        for sub in node.children:
+            if sub.type == "identifier":
+                return sub.text.decode("utf-8", errors="replace")
+        return None
+
+    @staticmethod
+    def _zig_string_value(node) -> Optional[str]:
+        """The unquoted contents of a ``string`` node."""
+        for sub in node.children:
+            if sub.type == "string_content":
+                return sub.text.decode("utf-8", errors="replace")
+        return None
+
+    def _handle_zig_function_declaration(
+        self, child, source, language, file_path, nodes, edges,
+        enclosing_class, enclosing_func, import_map, defined_names, _depth,
+    ) -> bool:
+        name = self._zig_first_identifier(child)
+        if not name:
+            return False
+        body = next((c for c in child.children if c.type == "block"), None)
+        self._emit_zig_function(
+            child, name, body, language, file_path, nodes, edges,
+            enclosing_class,
+        )
         return True
+
+    def _handle_zig_variable_declaration(
+        self, child, source, language, file_path, nodes, edges,
+        enclosing_class, enclosing_func, import_map, defined_names, _depth,
+    ) -> bool:
+        name = self._zig_first_identifier(child)
+        children = list(child.children)
+        eq = next((i for i, c in enumerate(children) if c.type == "="), None)
+        rhs = next(
+            (c for c in children[eq + 1:] if c.is_named), None,
+        ) if eq is not None else None
+        if not name or rhs is None:
+            return False
+        line = child.start_point[0] + 1
+
+        if rhs.type == "builtin_function":
+            builtin = next(
+                (c for c in rhs.children if c.type == "builtin_identifier"),
+                None,
+            )
+            if builtin is not None and builtin.text == b"@import":
+                args = next(
+                    (c for c in rhs.children if c.type == "arguments"), None,
+                )
+                arg = next(
+                    (c for c in args.children if c.type == "string"), None,
+                ) if args is not None else None
+                target = self._zig_string_value(arg) if arg is not None else None
+                if target:
+                    resolved = self._resolve_module_to_file(
+                        target, file_path, language,
+                    )
+                    edges.append(EdgeInfo(
+                        kind="IMPORTS_FROM",
+                        source=file_path,
+                        target=resolved if resolved else target,
+                        file_path=file_path,
+                        line=line,
+                    ))
+                    return True
+
+        kind_label = self._ZIG_SNAKE_CONTAINERS.get(rhs.type)
+        if kind_label is not None:
+            nodes.append(NodeInfo(
+                kind="Class",
+                name=name,
+                file_path=file_path,
+                line_start=line,
+                line_end=child.end_point[0] + 1,
+                language=language,
+                parent_name=enclosing_class,
+                extra={"zig_kind": kind_label},
+            ))
+            edges.append(EdgeInfo(
+                kind="CONTAINS",
+                source=(
+                    self._qualify(enclosing_class, file_path, None)
+                    if enclosing_class
+                    else file_path
+                ),
+                target=self._qualify(name, file_path, enclosing_class),
+                file_path=file_path,
+                line=line,
+            ))
+            self._extract_from_tree(
+                rhs, source, language, file_path, nodes, edges,
+                enclosing_class=name,
+                enclosing_func=enclosing_func,
+                import_map=import_map,
+                defined_names=defined_names,
+                _depth=_depth + 1,
+            )
+            return True
+
+        self._extract_zig_calls_in_subtree(
+            rhs, file_path, edges, enclosing_class, enclosing_func,
+        )
+        return True
+
+    def _handle_zig_test_declaration(
+        self, child, source, language, file_path, nodes, edges,
+        enclosing_class, enclosing_func, import_map, defined_names, _depth,
+    ) -> bool:
+        label = None
+        body = None
+        for sub in child.children:
+            if sub.type == "string":
+                label = self._zig_string_value(sub)
+            elif sub.type == "block":
+                body = sub
+        self._emit_zig_test(
+            child, label, body, language, file_path, nodes, edges,
+            enclosing_class,
+        )
+        return True
+
+    _ZIG_SNAKE_DISPATCH = {
+        "function_declaration": _handle_zig_function_declaration,
+        "variable_declaration": _handle_zig_variable_declaration,
+        "test_declaration": _handle_zig_test_declaration,
+    }
 
     def _handle_zig_var_decl(
         self,
@@ -14709,7 +14889,24 @@ class CodeParser:
                     label = stripped
             elif sub.type == "Block":
                 body_block = sub
+        self._emit_zig_test(
+            child, label, body_block, language, file_path, nodes, edges,
+            enclosing_class,
+        )
+        return True
 
+    def _emit_zig_test(
+        self,
+        child,
+        label: Optional[str],
+        body_block,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+    ) -> None:
+        """Synthetic ``test:<label>@L<n>`` Test node + its call sites."""
         line_no = child.start_point[0] + 1
         base = f"test:{label}" if label else "test"
         synthetic = f"{base}@L{line_no}"
@@ -14741,7 +14938,6 @@ class CodeParser:
             self._extract_zig_calls_in_subtree(
                 body_block, file_path, edges, enclosing_class, synthetic,
             )
-        return True
 
     @staticmethod
     def _zig_extract_import_target(args_node) -> Optional[str]:
@@ -14786,6 +14982,15 @@ class CodeParser:
         stack = [root]
         while stack:
             node = stack.pop()
+            callee = self._zig_snake_callee(node)
+            if callee:
+                edges.append(EdgeInfo(
+                    kind="CALLS",
+                    source=src_qn,
+                    target=callee,
+                    file_path=file_path,
+                    line=node.start_point[0] + 1,
+                ))
             if node.type in ("SuffixExpr", "FieldOrFnCall"):
                 children = node.children
                 for i, ch in enumerate(children):
@@ -14810,6 +15015,30 @@ class CodeParser:
                     break
             for ch in node.children:
                 stack.append(ch)
+
+    @staticmethod
+    def _zig_snake_callee(node) -> Optional[str]:
+        """Callee of a 2.x ``call_expression`` / ``builtin_function`` node.
+
+        ``f(x)`` -> ``f``; ``a.b.f(x)`` -> ``f``; ``@intCast(x)`` ->
+        ``@intCast``. ``@import`` is an IMPORTS_FROM edge, never a call.
+        """
+        if node.type == "builtin_function":
+            for sub in node.children:
+                if sub.type == "builtin_identifier":
+                    txt = sub.text.decode("utf-8", errors="replace")
+                    return None if txt == "@import" else txt
+            return None
+        if node.type != "call_expression" or not node.children:
+            return None
+        head = node.children[0]
+        if head.type == "identifier":
+            return head.text.decode("utf-8", errors="replace")
+        if head.type == "field_expression":
+            last = [c for c in head.children if c.type == "identifier"]
+            if last:
+                return last[-1].text.decode("utf-8", errors="replace")
+        return None
 
     # ------------------------------------------------------------------
     # JS/TS: variable-assigned functions  (const foo = () => {})
@@ -16916,23 +17145,21 @@ class CodeParser:
                 if sib.type == "decorator":
                     text = sib.text.decode("utf-8", errors="replace")
                     deco_list.append(text.lstrip("@").strip())
-        # Rust: attributes are preceding siblings of function_item, not
-        # children. Walk back through `attribute_item` nodes and strip the
-        # `#[ ]` (or `#![ ]`) wrapper.
+        # Rust: tree-sitter-language-pack 1.x gives attributes as preceding
+        # `attribute_item` siblings of function_item; 2.x nests them in an
+        # `attributes` child. Read both and strip the `#[ ]` / `#![ ]` wrapper.
         if language == "rust":
             sib = child.prev_sibling
             while sib is not None and sib.type == "attribute_item":
-                text = sib.text.decode("utf-8", errors="replace").strip()
-                if text.startswith("#!["):
-                    inner = text[3:].rstrip()
-                elif text.startswith("#["):
-                    inner = text[2:].rstrip()
-                else:
-                    inner = text
-                if inner.endswith("]"):
-                    inner = inner[:-1]
-                deco_list.append(inner.strip())
+                deco_list.append(_rust_attribute_text(sib))
                 sib = sib.prev_sibling
+            for sub in child.children:
+                if sub.type == "attributes":
+                    deco_list.extend(
+                        _rust_attribute_text(item)
+                        for item in sub.children
+                        if item.type == "attribute_item"
+                    )
         # C#: attributes use `attribute_list` child nodes ([HttpGet],
         # [Authorize]) rather than `modifiers > annotation`. Capture the
         # attribute name from each `attribute_list > attribute > identifier`.
