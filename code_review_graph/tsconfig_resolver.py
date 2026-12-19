@@ -321,16 +321,26 @@ class TsconfigResolver:
         extends: Optional[str] = data.get("extends")
         if extends and isinstance(extends, str) and extends.startswith("."):
             parent_path = Path(os.path.abspath(tsconfig_path.parent / extends))
-            if not parent_path.suffix:
-                parent_path = parent_path.with_suffix(".json")
-            contained_parent = self._contained_path(parent_path)
-            if contained_parent is not None:
-                parent_config = self._resolve_extends(contained_parent, seen)
+            # Like tsc: the path as written first, then with ".json" appended,
+            # so a dotted stem such as "../tsconfig.base" is found too. Each
+            # candidate is contained before anything on disk is looked at.
+            candidates = [parent_path]
+            if not str(parent_path).endswith(".json"):
+                candidates.append(Path(f"{parent_path}.json"))
+            for candidate in candidates:
+                contained_parent = self._contained_path(candidate)
+                if contained_parent is None:
+                    continue
+                parent_raw = _read_repo_text(contained_parent, self._repo_root)
+                if parent_raw is None:
+                    continue
+                parent_config = self._resolve_extends(contained_parent, seen, parent_raw)
                 parent_opts = parent_config.get("compilerOptions", {})
                 result.setdefault("compilerOptions", {}).update(parent_opts)
                 for anchor in ("_base_url_dir", "_paths_dir"):
                     if anchor in parent_config:
                         result[anchor] = parent_config[anchor]
+                break
 
         child_opts: dict = data.get("compilerOptions", {})
         result.setdefault("compilerOptions", {}).update(child_opts)

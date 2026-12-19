@@ -209,7 +209,6 @@ class TestBoundedSize:
     def test_the_default_limit_is_small(self):
         assert ch.MAX_BYTES <= 2 * 1024 * 1024
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="the guard uses flock")
     def test_two_writers_rolling_over_at_once_keep_the_old_log(self, tmp_path, monkeypatch):
         # Both writers see a full log. Without one lock around the size check,
         # the roll-over and the append, the second renames the first one's
@@ -233,6 +232,7 @@ class TestBoundedSize:
         _attach(tmp_path)
         other.join(timeout=5)
 
+        assert not other.is_alive()
         assert (tmp_path / (LOG_NAME + ".1")).read_text(encoding="utf-8") == full
         assert len(_log_lines(tmp_path)) == 2
 
@@ -414,6 +414,29 @@ class TestRealTools:
         text = (data_dir / LOG_NAME).read_text(encoding="utf-8")
         for leak in (SECRET_BODY, "core.py", "pkg", str(built_repo), "helper"):
             assert leak not in text
+
+    def test_a_compact_impact_answer_writes_one_line(self, built_repo, monkeypatch, capsys):
+        """The compact impact answer carries ``context_savings`` like the
+        others, so it must log like the others, from the tool and the CLI."""
+        from code_review_graph.tools import get_impact_radius
+
+        _enable(monkeypatch)
+        result = get_impact_radius(
+            changed_files=["pkg/core.py"], repo_root=str(built_repo), detail_level="compact",
+        )
+        argv = [
+            "code-review-graph", "impact", "--files", "pkg/core.py",
+            "--detail-level", "compact", "--repo", str(built_repo),
+        ]
+        with patch.object(sys, "argv", argv):
+            cli.main()
+        capsys.readouterr()
+
+        assert "context_savings" in result
+        entries = _log_lines(built_repo / ".code-review-graph")
+        assert [e["tool"] for e in entries] == ["get_impact_radius_tool", "impact"]
+        assert all(e["files"] == 1 and e["depth"] == 2 for e in entries)
+        assert entries[0]["saved_tokens"] == result["context_savings"]["saved_tokens"]
 
     def test_with_the_option_off_the_tools_write_nothing(self, built_repo, monkeypatch):
         from code_review_graph.tools import detect_changes_func, get_impact_radius
