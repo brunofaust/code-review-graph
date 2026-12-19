@@ -1,20 +1,37 @@
 # User Guide
 
-Applies to code-review-graph 2.4.0.
+Applies to code-review-graph 2.4.0.1.
+
+- [Installation](#installation) and [supported platforms](#supported-platforms)
+- [Uninstall](#uninstall)
+- [Upgrading](#upgrading)
+- [Core workflow](#core-workflow): build, review, watch, visualise, search, wiki
+- [Context savings](#context-savings): the Token Savings panel and the opt-in history
+- [Multi-repo daemon](#multi-repo-daemon)
+- [Supported languages](#supported-languages) and [what gets indexed](#what-gets-indexed)
+- [Ignore patterns](#ignore-patterns) and [symlinked folders](#symlinked-folders)
+- [Environment variables](#environment-variables) and [embedding providers](#embedding-providers)
+- [Tool filtering](#tool-filtering)
+- [Run with Docker or Podman](#run-with-docker-or-podman)
 
 ## Installation
 
 ```bash
 pip install code-review-graph
-code-review-graph install    # detect installed AI coding tools and configure each one
+code-review-graph install    # set up the AI coding tools found on this machine
 code-review-graph build      # parse the codebase
+code-review-graph doctor     # optional: check the copies, the graph and the hooks
 ```
 
-`install` detects which AI coding tools you have, writes an MCP server entry for each, installs hooks and skills where the platform supports them, and adds graph instructions to the platform's rules file (`CLAUDE.md`, `AGENTS.md`, and others). `--no-hooks`, `--no-skills` and `--no-instructions` skip those steps. `--dry-run` shows what each file would become, as one diff per file, and writes nothing. Without it, `install` lists the files it will change and asks about the instruction files before it writes anything; `--yes` answers yes for you. Restart the editor or tool afterwards.
+`install` finds which AI coding tools are on this machine and sets up only those: an MCP server entry for each, hooks and skills where the platform supports them, and graph instructions in the platform's rules file (`CLAUDE.md`, `AGENTS.md`, and others). It then names the tools it did not find (`Not found here, so not set up: ...`); `install --platform NAME` sets one up anyway. `--no-hooks`, `--no-skills` and `--no-instructions` skip those steps. `--dry-run` shows what each file would become, as one diff per file, and writes nothing. Without it, `install` lists the files it will change and asks about the instruction files before it writes anything; `--yes` answers yes for you, and Ctrl-C at the question stops with nothing written. With no terminal, as when an AI agent runs it, it takes the default answer, yes, and says so. Restart the editor or tool afterwards.
+
+The MCP entry and the hooks run the copy of code-review-graph that ran `install`. Inside a Poetry or uv project that is `poetry run code-review-graph` or `uv run code-review-graph`. When `install` itself ran from `uvx` or a `uv tool` install, it is `uvx code-review-graph`. Otherwise it is the full path of the Python that ran `install`, with `-P -m code_review_graph` (on Python 3.10, a one-line `-c` start-up), so the folder it starts in is not searched for modules. Hooks name that Python (or `uvx`) and fall back to `code-review-graph` on PATH when it is gone, as on a teammate's machine. So run `install` from the environment you want to use, and again after you move or upgrade the package. `code-review-graph doctor` shows which copy each one runs and exits 1 when one is out of step. It also fails on an MCP entry or hook that starts the package with `-m` but no `-P`, as releases before 2.4.0.1 wrote: run `install` again to rewrite it. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 `--steering` is off by default and only for Claude Code. It adds a hook that puts graph context, such as callers, callees, flows and tests, beside each `Grep`, `Glob`, `grep` or `rg` command and `Read`. That steers the model towards the graph, but it changes what the model sees on every one of those calls: on Flask, about 0.12 seconds and up to about 220 tokens each. `--no-steering` removes only that hook, and `uninstall` removes it too. A failed lookup never stops the tool call.
 
 `install` always adds `.code-review-graph/` to `.gitignore`. The other files it writes, such as `.claude/`, `.mcp.json` and `CLAUDE.md`, stay visible to git, because a team may want to commit them. Pass `--gitignore` to ignore them as well. It adds a block marked `# >>> code-review-graph install files >>>` that lists only the files and folders that run created and git does not track. A file that was already there, tracked or not, is never listed, and a folder the run created is listed whole. Running install again adds to the same block. `uninstall` removes the block and nothing else; to keep a listed file, delete its line.
+
+`install` also keeps a record of the files it writes inside the repository, in `.code-review-graph/install-manifest.json` (there even with `--data-dir` or `CRG_DATA_DIR`). Until Git tracks them, `build` and every review leave those files out, so your first review shows your change and not `.mcp.json` or hook scripts. Commit a file and it counts like any other. `uninstall` takes each file it removes or edits off the record, and deletes the record when it is empty. A listed file Git does not track that holds nothing once our entries are gone is removed, with the empty folders `install` made.
 
 To configure one platform only:
 
@@ -36,7 +53,7 @@ code-review-graph install --platform codebuddy
 | Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` |
 | Zed | `zed` | `~/Library/Application Support/Zed/settings.json` (macOS) or `~/.config/zed/settings.json` |
 | Continue | `continue` | `~/.continue/config.json` |
-| OpenCode | `opencode` | `opencode.jsonc` (preferred) or `opencode.json` |
+| OpenCode | `opencode` | `opencode.jsonc` (preferred) or `opencode.json`, plus the plugin `$XDG_CONFIG_HOME/opencode/plugins/crg-plugin.ts` (`$XDG_CONFIG_HOME` defaults to `~/.config`) |
 | MiMo Code | `mimo` | `.mimocode/mimocode.jsonc` if it exists, otherwise `.mimocode/mimocode.json` |
 | Antigravity | `antigravity` | `~/.gemini/antigravity/mcp_config.json` |
 | Gemini CLI | `gemini-cli` | `.gemini/settings.json` |
@@ -45,7 +62,7 @@ code-review-graph install --platform codebuddy
 | Qoder | `qoder` | `.qoder/mcp.json` |
 | GitHub Copilot | `copilot` | `.vscode/mcp.json` |
 | GitHub Copilot CLI | `copilot-cli` | `~/.copilot/mcp-config.json` |
-| Hermes Agent | `hermes` | `~/.hermes/config.yaml` (or `$HERMES_HOME/config.yaml`) |
+| Hermes Agent | `hermes` | `~/.hermes/config.yaml` (Windows: `%LOCALAPPDATA%\hermes\config.yaml`; or `$HERMES_HOME/config.yaml`) |
 | DeepSeek Harness | `dsh` | `~/.dsh/cordis.patch.yml` (or `$DSH_HOME/cordis.patch.yml`) + `AGENTS.md` |
 
 DeepSeek Harness reads `cordis.patch.yml` in its home folder for every profile,
@@ -75,20 +92,26 @@ MiMo Code reads `.mimocode/mimocode.json` and then `.mimocode/mimocode.jsonc`.
 `.json` file if not, and keeps other servers, settings and comments.
 `uninstall` removes it from both.
 
+OpenCode reads both `opencode.jsonc` and `opencode.json`. `install` writes to
+`opencode.jsonc`, or to `opencode.json` when only that one exists, and
+`uninstall` removes the entry from both. The OpenCode plugin goes in OpenCode's global
+plugins folder, under `$XDG_CONFIG_HOME` when it is set.
+
 ### Git pre-commit hook
 
-For Codex, Claude Code and Qoder, `install` also appends a `pre-commit` hook in
-the repository's hooks directory (found with `git rev-parse --git-path hooks`,
-so `core.hooksPath` setups work). The hook runs `update` and
-`detect-changes --brief` before each commit. It skips linked worktrees, so an
+`install` (with no `--platform`, or with `claude-code`, `codex` or `qoder`) also
+appends a `pre-commit` hook in the repository's hooks directory (found with
+`git rev-parse --git-path hooks`, so `core.hooksPath` setups work). The hook
+runs `update --quiet` and `detect-changes --brief` before each commit, so a
+commit shows only the risk summary. It skips linked worktrees, so an
 implicit update does not build a second graph for another branch; set
 `CRG_HOOK_WORKTREES=1` to run it there too. `--no-hooks` skips the hook.
 
 The same `install` also appends `post-checkout`, `post-merge` and
-`post-rewrite` hooks that run `update` after a branch switch, a merge or a
+`post-rewrite` hooks that run `update --quiet` after a branch switch, a merge or a
 rebase, including `git pull` in either mode, so the graph follows the checked
-out code between commits. A file checkout and `commit --amend` do not trigger
-an update, and the checkout a rebase makes before replaying local commits is
+out code between commits. `commit --amend` updates too, even with
+`--no-verify`. A file checkout does not trigger an update, and the checkout a rebase makes before replaying local commits is
 skipped in favour of a single update when the rebase finishes; a rebase with
 nothing left to replay updates at that checkout instead. They share the
 pre-commit hook's worktree rule and `--no-hooks` switch. An existing hook
@@ -103,27 +126,95 @@ runtime that will actually run the task and restart/refresh that runtime.
 Codex runs the installed hooks only after you mark them as trusted in Codex; until then the
 graph does not update on its own there.
 
+## Uninstall
+
+`uninstall` removes the files and entries code-review-graph owns from a Git or SVN working
+tree, and leaves other MCP servers, hooks, skills and JSONC comments alone. Run it from
+anywhere inside the tree. Shared config files are replaced in one step, so a failed write
+leaves the original as it was. A config file `install` made, which Git does not track and
+which holds nothing else, is removed, with the empty folders `install` made. With no
+terminal it takes the default answer, no, and says to pass `--yes`.
+
+```bash
+code-review-graph uninstall --dry-run    # preview only
+code-review-graph uninstall              # preview, confirm, apply
+code-review-graph uninstall --yes        # apply without asking
+code-review-graph uninstall --all-repos  # also clean every registered repository
+code-review-graph uninstall --keep-data  # remove integrations, keep graph databases
+code-review-graph uninstall --keep-user-configs --repo .  # this project only
+```
+
+## Upgrading
+
+To move to the latest release from any older one:
+
+```bash
+pip install -U code-review-graph     # or: pipx upgrade / uv tool upgrade code-review-graph
+code-review-graph doctor             # every copy, MCP entry and hook, and the version each runs
+code-review-graph install --dry-run  # see what changes, then run install
+code-review-graph build              # once: fixes reach only the files that are parsed again
+```
+
+1. **Upgrade every copy you have.** The MCP entry, the git and editor hooks and `crg-daemon`
+   can each run a different copy. Once 2.4.0 or later has opened a graph, a 2.3.9 copy
+   refuses it and an older 2.3.x copy can break it. `doctor` lists each copy and its version.
+2. **Run `install` again.** Since 2.4.0.1, MCP entries and hooks start Python with `-P`,
+   so the project folder is not searched for modules. `doctor` fails on an entry or hook that
+   starts the package with `-m` but no `-P`, until `install` rewrites it. Then restart the
+   editor, and run `crg-daemon restart` if you use the daemon.
+3. **Run `build` once.** `update` parses only changed files, so parse fixes reach the rest
+   of the graph only on a full build.
+4. **VS Code.** The first command of 2.4.0 or later moves the graph to schema 15. The VS Code
+   extension needs version 0.4.0 or later to read it.
+
+Each release in the [CHANGELOG](../CHANGELOG.md) ends with upgrade notes. Read them for
+every release you skip.
+
 ## Core Workflow
 
 ### 1. Build the graph (first time only)
+```bash
+code-review-graph build
 ```
-/code-review-graph:build-graph
+Or ask your assistant: "Build the code review graph for this project".
+Parses the whole codebase. Build time scales with repository size; a cold build of a ~3,000-file repository took about 40 seconds on the machine described in [REPRODUCING.md](REPRODUCING.md#incremental-update-latency). It ends like this:
+
+```text
+Full build: 4 files, 8 nodes, 11 edges (postprocess=full)
+Next: code-review-graph detect-changes --brief, or ask your assistant "Review my changes".
 ```
-Parses the whole codebase. Build time scales with repository size; a cold build of a ~3,000-file repository took about 40 seconds on the machine described in [REPRODUCING.md](REPRODUCING.md#incremental-update-latency).
+
+If it finds no source files, it prints `Warning: no source files found under <root>. Is this the project root?` on stderr instead; run it from the project root, or pass `--repo`.
 
 If some files fail to parse, the build or update result has status `partial` and its summary names the files. Their previous graph rows are kept. The CLI also prints a `Warning:` line for them on stderr.
 
 ### 2. Review changes (daily use)
+```bash
+code-review-graph detect-changes --brief
 ```
-/code-review-graph:review-delta
+Or ask your assistant: "Review my changes". Where `install` wrote skills, this uses the `review-changes` skill.
+Reviews your last commit plus your uncommitted and new files (the default base is `HEAD~1`), and their graph-derived impact radius. A new file Git does not track is reviewed whole. The files `install` wrote are left out until you commit them. In a repository with one commit it prints `Note: this repository has one commit; reviewing uncommitted and new files instead.` on stderr (with no commits, the note says `no commits yet`); in a shallow clone the note says so and how to fetch the last commit. The output looks like this:
+
+```text
+Analyzed 1 changed file(s):
+  - 2 changed function(s)/class(es)
+  - 1 affected flow(s)
+  - 1 test gap(s) (0 with no tested caller found, 1 reached only through a caller)
+  - Overall risk score: 0.80 of 1.00 (high)
+  - Reached only through a caller: check_password
+
+Review first (risk out of 1.00):
+  1. check_password  app/auth.py:1  risk 0.80 (high)  called by login  no tests found
+  2. login  app/auth.py:7  risk 0.80 (high)  called by handle_login  tested by test_login_ok
 ```
-Reviews the files changed since the last commit plus their graph-derived impact radius. Review and impact responses carry a compact `context_savings` estimate. Across the 6 benchmark repositories, graph queries use about 65x fewer tokens per question (median; range 36x to 376x) than reading the whole corpus. That baseline is an upper bound: against an agent that greps and reads the top 3 files, the median is 6.65x (range 4.2x to 72.6x). See the [README benchmarks](../README.md#benchmarks) and [REPRODUCING.md](REPRODUCING.md).
+
+A boxed `Token Savings` panel follows (see [Context Savings](#context-savings)). Review and impact responses carry a compact `context_savings` estimate. Across the 6 benchmark repositories, graph queries use about 63x fewer tokens per question (median; range 35x to 358x) than reading the whole corpus. That baseline is an upper bound: against an agent that greps and reads the top 3 files, the median is 6.65x (range 4.2x to 72.6x). See the [README benchmarks](../README.md#benchmarks) and [REPRODUCING.md](REPRODUCING.md).
 
 ### 3. Review a PR
+```bash
+code-review-graph detect-changes --brief --base main
 ```
-/code-review-graph:review-pr
-```
-Structural review of a branch diff with blast-radius analysis.
+Structural review of a branch diff with blast-radius analysis. A `--base` Git does not know stops with exit 1 and `Error: base 'main' is not a known revision. ...`; in a shallow clone, run `git fetch origin main` first.
 
 ### 4. Watch mode (optional)
 ```bash
@@ -134,7 +225,7 @@ Updates the graph on every file save.
 ### 5. Visualize the graph (optional)
 ```bash
 code-review-graph visualize
-open .code-review-graph/graph.html
+open .code-review-graph/graph.html    # macOS; on Linux: xdg-open .code-review-graph/graph.html
 ```
 Interactive D3.js force-directed graph. Past 2,000 nodes it starts collapsed (File nodes only); click a file to expand its children. Past 3,000 nodes or 9,000 edges, the default `--mode auto` draws one node per community instead, or per file when there are no communities. `--seed-symbol`, `--seed-file`, `--seed-changed` and `--seed-flow` draw only the part of the graph around a symbol, file, change or flow. Use the search bar to filter and click legend edge types to toggle them. `--format json|graphml|svg|obsidian|cypher` writes other formats.
 
@@ -142,9 +233,11 @@ Interactive D3.js force-directed graph. Past 2,000 nodes it starts collapsed (Fi
 ```bash
 pip install "code-review-graph[embeddings]"
 ```
-Then run `code-review-graph embed` or the `embed_graph_tool` MCP tool to compute vectors. `semantic_search_nodes_tool` uses vector similarity when matching embeddings exist and falls back to keyword/FTS search otherwise.
+Then run `code-review-graph embed` or the `embed_graph_tool` MCP tool to compute vectors. `semantic_search_nodes_tool` uses vector similarity when matching embeddings exist and falls back to keyword/FTS search otherwise. Pass `include_source=True` to get each hit's source lines with it, so you need not open the files. Add `expand_neighbors=True` as well to also get the direct callers and callees of the top three hits. `max_source_lines` (1 to 60, default 60) caps each snippet. Source is not attached when `detail_level="minimal"`.
 
-Providers: local sentence-transformers, OpenAI-compatible endpoints, Google Gemini, MiniMax, and Voyage AI. Local embeddings read `CRG_EMBEDDING_MODEL`; OpenAI-compatible providers read `CRG_OPENAI_BASE_URL`, `CRG_OPENAI_API_KEY` and `CRG_OPENAI_MODEL`; Voyage reads `VOYAGE_API_KEY` and optionally `CRG_VOYAGE_MODEL`. Cloud providers print an egress warning unless `CRG_ACCEPT_CLOUD_EMBEDDINGS=1` is set. The full variable list is in the [README](../README.md#environment-variables).
+Providers: local sentence-transformers, OpenAI-compatible endpoints, Google Gemini, MiniMax, and Voyage AI. Local embeddings read `CRG_EMBEDDING_MODEL`, and MCP tools use only that model; `code-review-graph embed --model` can name another, as a Hugging Face ID or a folder written as `./path`. On torch older than 2.6 (Intel Macs stop at 2.2), a local model must keep all its weights in safetensors format. OpenAI-compatible providers read `CRG_OPENAI_BASE_URL`, `CRG_OPENAI_API_KEY` and `CRG_OPENAI_MODEL`; Voyage reads `VOYAGE_API_KEY` and optionally `CRG_VOYAGE_MODEL`. Cloud providers print an egress warning unless `CRG_ACCEPT_CLOUD_EMBEDDINGS=1` is set. The full variable list is in [Environment variables](#environment-variables).
+
+With the local provider, an MCP tool call that names another model is not followed: `semantic_search_nodes_tool` ignores it with a warning, and `embed_graph_tool`, `build_or_update_graph_tool` and `run_postprocess_tool` return an error. Search loads no model when no stored vector was made by it. A bare model name is refused when a folder in the working directory has that name, as written or as `sentence-transformers/<name>`; to load that folder, write it as a path such as `./name`.
 
 Embedding text includes the first paragraph of each function or class docstring. For a graph created by an older release, run a full build once before re-embedding so every file gains that metadata.
 
@@ -168,7 +261,7 @@ code-review-graph detect-changes --brief              # against HEAD~1
 code-review-graph detect-changes --brief --base main
 ```
 
-When `--base` names a branch, the diff runs against the merge base of that branch and HEAD, which is the file set GitHub shows for a pull request. Commit hashes and other revisions are used as given. `detect-changes` is read-only; use `update --brief` when the graph may be stale.
+When `--base` names a branch, the diff runs against the merge base of that branch and HEAD, which is the file set GitHub shows for a pull request. Commit hashes and other revisions are used as given. A revision Git does not know is an error (exit 1), never a quiet review of the working tree; the MCP review tools answer `status: "error"`. `detect-changes` is read-only; use `update --brief` when the graph may be stale. Exit codes for every command are in [COMMANDS.md](COMMANDS.md#exit-codes).
 
 ### 8. Explore architecture
 Ask your MCP client: "Show me the architecture of this project". This calls `get_architecture_overview_tool`, which returns a community-based architecture map with coupling warnings.
@@ -183,7 +276,7 @@ Writes one markdown page per detected community, plus an index, to `.code-review
 ```bash
 code-review-graph register /path/to/other/repo --alias mylib
 ```
-Then use `cross_repo_search_tool` to search every registered repository, or pass `repos=["mylib"]` to search a subset. `code-review-graph serve --http --multi-repo` runs one HTTP server for every registered repository; each tool call must then name one in `repo_root`.
+Then use `cross_repo_search_tool` to search every registered repository, or pass `repos=["mylib"]` to search a subset. `code-review-graph serve --multi-repo` serves registered repositories over stdio. Add `--http` to use Streamable HTTP. Each tool with a `repo_root` parameter requires a registered repository's absolute path.
 
 `code-review-graph repos` lists each repository's registered `data_dir`, marking
 missing directories with `[MISSING]`. If a registered directory disappears and
@@ -206,7 +299,27 @@ paths match the graph. Their `unmatched_files` field and summary identify missin
 For a mix of indexed and missing files, risk describes the indexed subset; check the
 missing paths or rebuild the graph before treating that result as complete.
 
-Review and impact responses include compact `context_savings` metadata (`estimated`, `saved_tokens`, `saved_percent`). The CLI shows the same figures as a boxed `Token Savings` panel on `detect-changes --brief` and `update --brief`, with a breakdown (Functions / Tests / Risk / Other) that sums to the graph response size. Add `--verify` to compare against OpenAI's `cl100k_base` tokenizer (needs `pip install tiktoken`). The figures are labelled estimated because they use a `chars / 4` approximation; the calibration in [REPRODUCING.md](REPRODUCING.md#calibration-table) puts the aggregate estimate within about 1% of real tokens. A small single-file change can use more context than the raw file, because the graph metadata has a fixed overhead.
+Review and impact responses include compact `context_savings` metadata (`estimated`, `saved_tokens`, `saved_percent`). The CLI shows the same figures as a boxed `Token Savings` panel on `detect-changes --brief` and `update --brief`, with a breakdown (Functions / Tests / Risk / Other) that sums to the graph response size. Add `--verify` to compare against OpenAI's `cl100k_base` tokenizer (needs `pip install tiktoken`). The figures are labelled estimated because they use a `chars / 4` approximation; the calibration in [REPRODUCING.md](REPRODUCING.md#calibration-table) puts the aggregate estimate within about 1% of real tokens. A small single-file change can use more context than the raw file, because the graph metadata has a fixed overhead. A change with no changed functions, such as a docs edit, gets one line instead of the panel, as there is nothing to measure.
+
+The panel shows how many tokens the graph saved compared with handing the changed files to an agent as they are:
+
+```text
+┌─────────────────────── Token Savings ────────────────────────┐
+│ Full context would be:     12,921 tokens                     │
+│ Graph context used:           762 tokens                     │
+│ Saved:                     12,159 tokens (~94%)              │
+│ Breakdown: Functions 244 · Tests 191 · Risk 244 · Other 83   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+Two commands print it. They differ in one thing: whether the graph is updated first. Above the panel, `detect-changes --brief` also lists up to three things to review first, each with its file and line, its risk out of 1.00, its callers and its tests.
+
+| Command | What it does | When to use |
+|---|---|---|
+| `detect-changes --brief` | Read-only. Asks the existing graph about the current changes and prints the panel. | Most of the time; hooks or `crg-daemon` keep the graph fresh. |
+| `update --brief` | Parses the changed files into the graph first, then prints the same panel. | After a rebase, a large change set, or whenever the graph may be stale. |
+
+The same `context_savings` metadata comes with the JSON answers of the `get_impact_radius_tool`, `get_review_context_tool`, `detect_changes_tool` and `get_architecture_overview_tool` MCP tools.
 
 ### Context history
 
@@ -217,10 +330,11 @@ off by default:
 export CRG_CONTEXT_HISTORY=1     # or set it in the "env" of your MCP server config
 ```
 
-Each response that carries `context_savings` (from `get_impact_radius`,
-`get_review_context`, `detect_changes`, the compact `get_architecture_overview`,
-`detect-changes`, `update --brief`, `impact` and `architecture`) then adds one
-line to `context-history.jsonl` next to `graph.db`:
+Each response that carries `context_savings` (from `get_impact_radius_tool`,
+`get_review_context_tool`, `detect_changes_tool`, the minimal
+`get_architecture_overview_tool`, `detect-changes`, `update --brief`, `impact`
+and `architecture`) then adds one line to `context-history.jsonl` next to
+`graph.db`:
 
 ```json
 {"v":1,"ts":"2026-11-09T18:59:01Z","tool":"detect_changes_tool","baseline_tokens":12932,"returned_tokens":773,"saved_tokens":12159,"detail_level":"minimal","files":3,"depth":2}
@@ -267,21 +381,79 @@ more than reading the files. `Largest reply` is the biggest single reply,
 which is where to look for a spike. Rows by day use UTC days, and `--days 1`
 means today.
 
-The evaluation runner produces the benchmark numbers quoted in the README:
+To reproduce the benchmark numbers quoted in the README, follow [REPRODUCING.md](REPRODUCING.md). The eval runner is one part of it:
 
 ```bash
-code-review-graph eval --all
+code-review-graph eval --all --embed
 ```
+
+## Multi-repo daemon
+
+If `install` gives your editor no hooks (Windsurf or Zed, for example), or you want graphs
+kept fresh without an editor, the daemon watches your repositories and updates their graphs.
+It comes with `code-review-graph`; there is nothing else to install.
+
+```bash
+# 1. Register the repos to watch
+crg-daemon add ~/project-a --alias proj-a
+crg-daemon add ~/project-b
+
+# 2. Start the daemon (runs in the background)
+crg-daemon start
+
+# 3. Check on it
+crg-daemon status                       # daemon and per-repo watcher status
+crg-daemon logs --repo proj-a --follow  # follow the log of one repo
+crg-daemon stop                         # stop the daemon and all watchers
+```
+
+The same commands work as `code-review-graph daemon start|stop|status|...`.
+
+`crg-daemon add` writes to `~/.code-review-graph/watch.toml` (or `$CRG_HOME/watch.toml`),
+which you can also edit yourself:
+
+```toml
+[[repos]]
+path = "/home/user/project-a"
+alias = "proj-a"
+
+[[repos]]
+path = "/home/user/project-b"
+alias = "project-b"
+```
+
+The daemon watches this file and starts or stops a watcher for each repo added or removed.
+A health check every 30 seconds restarts watchers that died. An alias must be a plain name,
+because it names the repo's log file. The full reference, with the `[daemon]` settings, is in
+[COMMANDS.md](COMMANDS.md#standalone-daemon-cli-crg-daemon); stalled watchers are covered in
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md#watcher-is-running-but-the-graph-stopped-updating).
 
 ## Supported Languages
 
-The parser covers Python, JavaScript, TypeScript/TSX, Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin, Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, shell scripts, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL (Oracle), dbt models (`ref()` and `source()` become imports), Terraform/OpenTofu (`.tf`; other `.hcl` files become file nodes only), Ansible YAML (playbooks, roles, tasks), value-free generic YAML structure (translation files in folders such as `locales/` become file nodes only), XSLT stylesheets (`.xsl`, `.xslt`), value-free JSON structure (`.json`; translation, test, docs, example and data files keep only a file node, and lock files are skipped), Vue/Svelte single-file components, HTML pages (`.html`, `.htm`; inline scripts, plus `div`, `section` and `article` blocks with an id as `DocSection` nodes), Astro files (parsed with the TypeScript grammar), Jupyter and Databricks notebooks (`.ipynb` and Databricks `.py` exports), Perl XS files (`.xs`), Robot Framework files (`.robot`, `.resource`), and Liquid templates (`.liquid`).
+The parser covers Python, JavaScript/TypeScript/TSX (including `.mjs`, `.cjs`, `.mts` and `.cts`), Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin (`.kt`, `.kts`), Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, shell scripts, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL (Oracle), dbt models (`ref()` and `source()` become imports), Terraform/OpenTofu (`.tf`, and Terraform blocks in `.hcl` files; an `.hcl` file with no Terraform blocks keeps only a file node), Ansible YAML (playbooks, roles, tasks), Spring Boot application config (`application.properties`, `application.yml`, `application.yaml` and their `application-<profile>` variants; key names and value types only, never values), value-free generic YAML structure (translation files in folders such as `locales/` become file nodes only), XSLT stylesheets (`.xsl`, `.xslt`), value-free JSON structure (`.json`; translation, test, docs, example and data files keep only a file node, and lock files are skipped), Vue/Svelte single-file components, HTML pages (`.html`, `.htm`; inline scripts, plus `div`, `section` and `article` blocks with an id as `DocSection` nodes), Astro files (parsed with the TypeScript grammar), Jupyter and Databricks notebooks (`.ipynb` and Databricks `.py` exports), Perl XS files (`.xs`), Robot Framework files (`.robot`, `.resource`), and Liquid templates (`.liquid`). Other `.properties` files are not treated as source code.
 
 Extension-less scripts are detected by shebang for bash/sh/zsh/ksh/dash/ash, Python, Node, Ruby, Perl, Lua, Rscript, and PHP interpreters.
 
 Languages not covered can be added through a `.code-review-graph/languages.toml` file. See [CUSTOM_LANGUAGES.md](CUSTOM_LANGUAGES.md).
 
 ## What Gets Indexed
+
+PHP projects also get Composer PSR-4 imports kept inside the repository, Blade template
+references, and Laravel Route and Eloquent edges when the source shows explicit framework
+imports, model inheritance and receiver evidence. Static Laravel routes in `routes/*.php` give
+`Endpoint` nodes and controller `HANDLES` edges, including literal group prefixes.
+
+Java projects get Spring dependency-injection call resolution, request endpoints and WebFlux
+routes, scheduled triggers, application-event publisher-to-listener edges, Spring AOP
+advice-to-target edges, and Temporal workflow and activity edges. Each resolver runs after
+the parse and needs the injected field, published event or workflow stub to be visible in the
+repository.
+
+YAML templates under a Helm chart's `templates/` directory that access
+`.Values` or `$.Values` gain a file-level dependency on their chart's
+`values.yaml`. Use `importers_of` or impact analysis to find the templates
+affected by an edit to those defaults. Rebuild an existing graph to index
+templates it has already parsed.
 
 Terraform provider aliases have distinct names (`provider.aws.west`), while the default
 provider retains `provider.aws`. Resource/data `provider` selections and module `providers`
@@ -341,6 +513,8 @@ In git repositories, indexing is based on tracked files plus untracked files git
 ## Symlinked Folders
 
 By default, symlinks are not followed: a symlinked file or folder adds nothing to the graph.
+A tracked symlink whose target cannot be read, for lack of permission say, is skipped with a
+warning; `build`, `update` and the review tools go on with the other files.
 
 To follow symlinked folders, pass `--follow-symlinks` to `build`, `update` or `watch`, or set
 `CRG_FOLLOW_SYMLINKS=1`. Set the variable where hooks, the MCP server and the daemon run too,
@@ -375,3 +549,194 @@ When it is on:
 Only turn it on for repositories whose links you trust. A link committed by someone else can
 point anywhere on your machine, and with the option on its files are indexed and served to
 your AI tools.
+
+## Environment variables
+
+Set these where the command, the MCP server, the hooks or the daemon runs. For an MCP server,
+put them in the `env` of its entry in your tool's config.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `CRG_REPO_ROOT` | The repository root to use when no `--repo` is given. A root named here may be any folder, as with `serve --repo` | - |
+| `CRG_GIT_TIMEOUT` | Timeout in seconds for Git operations (build, update, watch) | `30` |
+| `CRG_DISCOVERY_TIMEOUT` | Timeout in seconds for each Git command that finds what changed, when a review tool or command was not given a file list. Running out reports an error, never "no changes" | `5`, or `CRG_GIT_TIMEOUT` when you set that yourself |
+| `CRG_DATA_DIR` | Folder for graph databases and generated files. `install`'s record of the files it wrote stays in `.code-review-graph/` in the repository | - |
+| `CRG_HOME` | Folder for per-user state: the multi-repo registry (`registry.json`), the daemon's `watch.toml`, its pid and state files, and `logs/` | `~/.code-review-graph` |
+| `CRG_HOOK_WORKTREES` | Set to `1` to let the git hooks run in linked git worktrees | - |
+| `CRG_EMBEDDING_MODEL` | Model for local vector embeddings; MCP tools cannot choose another | `all-MiniLM-L6-v2` |
+| `CRG_ACCEPT_CLOUD_EMBEDDINGS` | Set to `1` to turn off the warning that cloud embeddings send text off the machine | - |
+| `CRG_ALLOW_REMOTE_CODE` | Allow Hugging Face models that need `trust_remote_code=True` | `0` |
+| `CRG_VECTOR_CACHE` | Set to `1` to keep embedding vectors in memory between semantic searches instead of reading them all back from SQLite on every query. Costs RAM (vectors × dimensions × 4 bytes per cached index) and one open read connection per cached database for the life of the process: on Windows, `graph.db` cannot be deleted or replaced while it is open | - |
+| `CRG_MAX_IMPACT_NODES` | Most nodes in impact analysis | `500` |
+| `CRG_MAX_IMPACT_DEPTH` | Search depth for blast-radius analysis | `2` |
+| `CRG_MAX_BFS_DEPTH` | Most depth for graph traversal | `15` |
+| `CRG_MAX_CHANGED_FUNCS` | Most changed functions analysed in one change report | `500` |
+| `CRG_MAX_DELETION_FILES` | Most files whose old version is read in one change report, to name the functions and classes a diff deleted | `100` |
+| `CRG_MAX_CHANGED_YAML_PATHS` | Most changed YAML paths analysed in one change report, and separately the same number of JSON paths | `200` |
+| `CRG_MAX_TRANSITIVE_FRONTIER` | Most callees followed per hop when `tests_for` and `detect-changes` look for tests. The first by name are kept, so one graph always gives one answer | `50` |
+| `CRG_CALLER_TEST_ROUTE_DEPTH` | Hops to walk up incoming `CALLS` when looking for a tested caller of an untested changed symbol. Reported as a note, never as coverage | `2` |
+| `CRG_CALLER_TEST_ROUTE_MAX_CALLERS` | Most callers looked at while searching for that tested caller | `500` |
+| `CRG_TOOL_TIMEOUT` | Timeout in seconds for read-only MCP tools (`0` turns it off). Does not cover the tools that write: build, postprocess, embed, wiki and apply-refactor | `0` |
+| `CRG_CHURN_WINDOW_DAYS` | Window for `detect-changes --churn` commit counts | `90` |
+| `CRG_CONTEXT_HISTORY` | Set to `1` to keep a local log of each `context_savings` estimate in `.code-review-graph/context-history.jsonl`; read it with `code-review-graph context-history`. It holds token counts, tool names, a timestamp, a detail level and file and depth counts, never file names, paths or source text, and is never sent anywhere | - |
+| `CRG_LEIDEN_SEED` | Seed for Leiden community detection | `42` |
+| `CRG_RECURSE_SUBMODULES` | Include git submodules when set to `1`, `true` or `yes` | - |
+| `CRG_FOLLOW_SYMLINKS` | Follow symlinked folders, inside or outside the repository, when set to `1`, `true`, `yes` or `on`; same as `--follow-symlinks`. See [Symlinked folders](#symlinked-folders) | - |
+| `CRG_MAX_FOLLOWED_FILES` | Most files taken through followed symlinked folders | `10000` |
+| `CRG_TOOLS` | Comma-separated list of the MCP tools to offer when serving. See [Tool filtering](#tool-filtering) | - |
+| `CRG_READ_ONLY` | Set to `1` (or `true`, `yes`, `on`) to open the graph read-only. Nothing in the data folder is created, upgraded or logged, and commands that write fail. The Codex skill's read-only CLI sets it | - |
+| `CRG_BIN` | The `code-review-graph` program the Codex skill's read-only CLI runs, when it has another name or is not on PATH | the one on PATH |
+| `GOOGLE_API_KEY` | API key for Google Gemini embeddings | - |
+| `MINIMAX_API_KEY` | API key for MiniMax embeddings | - |
+| `VOYAGE_API_KEY` | API key for Voyage embeddings | - |
+| `CRG_VOYAGE_MODEL` | Model for Voyage embeddings | `voyage-code-3` |
+| `CRG_VOYAGE_OUTPUT_DIMENSION` | Output dimension for Voyage embeddings | `1024` |
+| `CRG_VOYAGE_OUTPUT_DTYPE` | Output dtype for Voyage embeddings | `float` |
+| `CRG_VOYAGE_BASE_URL` | Voyage embeddings endpoint | `https://api.voyageai.com/v1` |
+| `CRG_VOYAGE_BATCH_SIZE` | Batch size for Voyage requests | `100` |
+| `CRG_VOYAGE_MIN_INTERVAL_SEC` | Least delay between Voyage requests | `0` |
+| `CRG_OPENAI_BASE_URL` | OpenAI-compatible embeddings endpoint | - |
+| `CRG_OPENAI_API_KEY` | API key for OpenAI-compatible embeddings | - |
+| `CRG_OPENAI_MODEL` | Model for OpenAI-compatible embeddings | - |
+| `CRG_OPENAI_DIMENSION` | Fix the embedding dimension (v3 models can reduce it) | - |
+| `CRG_OPENAI_BATCH_SIZE` | Batch size for OpenAI-compatible requests | `100` |
+| `NO_COLOR` | Turn off ANSI colours in the terminal | - |
+| `CRG_PARSE_WORKERS` | Most parse workers a build or update starts | the number of CPUs, at most `8` |
+| `CRG_PARSE_EXECUTOR` | `process` or `thread`: how parse workers run. The MCP server, and Windows with no terminal, use threads | `process` |
+| `CRG_SERIAL_PARSE` | Set to `1` to parse one file at a time (for debugging) | - |
+| `CRG_ENABLE_ENRICHMENT` | Set to `1` to resolve Python method calls with Jedi on every build and update (needs the `enrichment` extra; about a second more per Python file). Same as `build --enrich` | off |
+| `CRG_DISABLE_ENRICHMENT` | Set to `1` to never run Jedi, even when asked to | - |
+
+More settings live with the feature they tune: `CRG_CHURN_TIMEOUT` and
+`CRG_CHURN_MAX_COMMITS` in [COMMANDS.md](COMMANDS.md#cli-commands) (`detect-changes --churn`),
+and the watch and daemon settings (`CRG_MAX_WATCH_SCHEDULES`, `CRG_WATCH_PLAN_DEPTH`,
+`CRG_WATCH_SPLIT_MIN_DIRS`, `CRG_RESTART_BACKOFF` and the rest) and `CRG_NESTED_OUTPUT_SCAN`
+in [TROUBLESHOOTING.md](TROUBLESHOOTING.md#watcher-is-running-but-the-graph-stopped-updating).
+
+### Embedding providers
+
+OpenAI-compatible embeddings need no extra install. Set the variables and pass
+`provider="openai"` to `embed_graph_tool`, or `--provider openai` to `embed`:
+
+```bash
+export CRG_OPENAI_BASE_URL=http://127.0.0.1:3000/v1     # or https://api.openai.com/v1
+export CRG_OPENAI_API_KEY=sk-...
+export CRG_OPENAI_MODEL=text-embedding-3-small          # whatever your gateway serves
+# optional:
+export CRG_OPENAI_DIMENSION=1536                        # fix the dimension (v3 models can reduce it)
+export CRG_OPENAI_BATCH_SIZE=100                        # lower it for gateways with tight limits
+```
+
+There is no warning about text leaving the machine when the base URL points at this machine
+(`127.0.0.1`, `localhost`, `0.0.0.0`, `::1`).
+
+Voyage embeddings need no extra install either. Set `VOYAGE_API_KEY` and pass
+`provider="voyage"`; the default model is `voyage-code-3`:
+
+```bash
+export VOYAGE_API_KEY=pa-...
+export CRG_ACCEPT_CLOUD_EMBEDDINGS=1
+code-review-graph embed --provider voyage --model voyage-code-3
+```
+
+Google Gemini needs `pip install "code-review-graph[google-embeddings]"` and
+`GOOGLE_API_KEY`; MiniMax needs `MINIMAX_API_KEY`.
+
+**Choosing a model.** Avoid `-preview`, `-beta` or `-exp` model IDs for an index you plan to
+keep: a preview model can change its weights (a new dimension means embedding everything
+again) or be withdrawn. Prefer released models such as `text-embedding-3-small` or
+`text-embedding-3-large` (OpenAI), or `gemini-embedding-001` (the Gemini provider).
+
+**What is sent.** The embedding text is names, signatures, the place in the code, and the
+first paragraph of a docstring or doc comment, cut to a set length. Function bodies are not
+sent. A graph made before docstrings were read needs one full `code-review-graph build`
+before you embed again. Routine builds never refresh embeddings; to refresh after a build,
+pass both `--embedding-provider` and `--embedding-model`. Cloud providers receive this text
+and may charge for it.
+
+## Tool filtering
+
+The MCP server offers 30 tools. To offer only some of them, use `--tools` or `CRG_TOOLS`:
+
+```bash
+# CLI flag
+code-review-graph serve --tools query_graph_tool,semantic_search_nodes_tool,detect_changes_tool
+
+# Environment variable
+CRG_TOOLS=query_graph_tool,semantic_search_nodes_tool code-review-graph serve
+```
+
+The flag wins over the variable. With neither, every tool is offered. In an MCP client
+config:
+
+```json
+{
+  "mcpServers": {
+    "code-review-graph": {
+      "command": "code-review-graph",
+      "args": ["serve", "--tools", "query_graph_tool,semantic_search_nodes_tool,detect_changes_tool,get_review_context_tool"]
+    }
+  }
+}
+```
+
+The tool names are listed in [COMMANDS.md](COMMANDS.md#all-30-tools).
+
+## Run with Docker or Podman
+
+No image is published. Build one from a release tag; a plain clone gives the `staging`
+branch, which can hold changes not yet released:
+
+```bash
+git clone --branch v2.4.0.1 https://github.com/tirth8205/code-review-graph.git
+cd code-review-graph
+docker build -t code-review-graph:local .
+```
+
+From the repository you want to analyse, run:
+
+```bash
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  --env HOME=/tmp \
+  --volume "$PWD:/workspace" \
+  code-review-graph:local build
+```
+
+The mounted repository must be writable. The command above uses your user and group IDs, so
+the `.code-review-graph/` folder it makes stays yours. Run these commands as a host user
+that is not root.
+
+For Podman, build the same Dockerfile from the same clone and keep your user mapping:
+
+```bash
+podman build -t code-review-graph:local .
+podman run --rm \
+  --userns=keep-id \
+  --env HOME=/tmp \
+  --volume "$PWD:/workspace" \
+  code-review-graph:local build
+```
+
+The graph stays in `.code-review-graph/` in the mounted repository and stores container
+paths such as `/workspace/app.py`. Run `update` and `detect-changes` through Docker or Podman
+with the same `/workspace` mount. An `update` on the host can fail on this graph with "built
+with a different repository root". To switch to host commands, run `code-review-graph build`
+on the host to build the graph again with host paths.
+
+Replace `build` with `status` to look at the saved graph. The image includes Git and runs as
+a user that is not root by default. No graph is made while the image is built.
+
+These examples use macOS and Linux shell syntax. On macOS, start your Docker engine or
+Podman machine first. On a host with SELinux on, such as Fedora, add `:z` to the mount
+(`"$PWD:/workspace:z"`), or the container cannot reach the repository.
+
+To serve MCP over HTTP from a container, bind beyond localhost with `--allow-remote`, and add
+`--allow-host NAME` for the name other containers use, such as a Compose service name:
+
+```bash
+code-review-graph serve --http --host 0.0.0.0 --allow-remote --allow-host crg
+```
+
+Anyone who can reach that port can run every tool, with no login; see
+[COMMANDS.md](COMMANDS.md#cli-commands).

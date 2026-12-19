@@ -1,8 +1,58 @@
 # Features
 
-Release highlights by version. The full changelog is in [CHANGELOG.md](../CHANGELOG.md).
+What code-review-graph does, then the highlights of each release. Every change is in
+[CHANGELOG.md](../CHANGELOG.md).
 
-## v2.4.0 (Current)
+## Feature list
+
+| Feature | Details |
+|---------|---------|
+| **Incremental updates** | Parses again only files whose hash changed. On a ~3,000-file repo a two-file edit takes ~2.5 s on the hook path ([measured](REPRODUCING.md#incremental-update-latency)). |
+| **Languages and notebooks** | See [Supported languages](USAGE.md#supported-languages). |
+| **Framework-aware PHP parsing** | Composer PSR-4 imports kept inside the repository, Blade template references, Laravel Route-to-controller and Eloquent relationship edges when the source shows evidence for them, and classes taken from the Laravel container |
+| **Framework-aware Java parsing** | Spring dependency-injection call resolution, request endpoints and WebFlux routes, scheduled triggers, application-event publisher-to-listener edges, Spring AOP advice edges, Temporal workflow and activity edges, and Spring Boot config keys indexed without their values |
+| **Blast-radius analysis** | Which functions, classes and files a change is likely to affect |
+| **Auto-update hooks** | Editor hooks, git hooks (before each commit, after checkout, merge and rebase) and watch mode update the graph as you work |
+| **Semantic search** | Optional vector embeddings through sentence-transformers, Google Gemini, MiniMax, Voyage AI, or any OpenAI-compatible endpoint |
+| **Interactive visualisation** | D3.js force-directed graph with search, community legend toggles and nodes sized by links, plus a neighbourhood view seeded from a symbol, file, flow or change |
+| **Hub and bridge detection** | Most-connected nodes and chokepoints (betweenness centrality) |
+| **Surprise scoring** | Unexpected coupling: across communities, across languages, from the edge of the graph to a hub |
+| **Knowledge gap analysis** | Isolated nodes, untested hotspots, thin communities, import cycles |
+| **Suggested questions** | Review questions drawn from bridges, hubs and surprises |
+| **Edge confidence** | Four tiers (EXTRACTED, INFERRED, AMBIGUOUS, UNRESOLVED) with scores on edges, so a call the graph could not bind says so |
+| **Graph traversal** | Breadth-first or depth-first walks from any node, with a depth and a token budget; `path_to` shows how one symbol reaches another and names the weakest hop |
+| **Export formats** | GraphML, Neo4j Cypher, Obsidian vault, JSON, and SVG (SVG needs matplotlib from the `eval` extra) |
+| **Token benchmarking** | `code_review_graph/token_benchmark.py` measures whole-corpus tokens against graph query tokens per question |
+| **Estimated context savings** | `context_savings` metadata (`estimated`, `saved_tokens`, `saved_percent`) on review, impact, detect-changes and architecture answers |
+| **Community auto-split** | Communities above 25% of the graph are split again with Leiden |
+| **Execution flows** | Call chains from entry points, sorted by weighted criticality |
+| **Community detection** | Leiden clustering, with the resolution scaled to the graph's size |
+| **Architecture overview** | Architecture map from communities, with coupling warnings |
+| **Risk-scored reviews** | `detect_changes` maps diffs to affected functions, YAML and JSON paths, flows and test gaps |
+| **Custom languages** | New languages through `.code-review-graph/languages.toml`, no fork needed |
+| **GitHub Action** | One risk-scored comment on each pull request in CI, with an optional `fail-on-risk` merge gate |
+| **Refactoring tools** | Rename preview, dead code detection that knows frameworks, suggestions from communities |
+| **Wiki generation** | Markdown wiki from community structure |
+| **Multi-repo registry** | Register several repos and search across them |
+| **Multi-repo daemon** | `crg-daemon` watches several repos as child processes, with health checks and restarts |
+| **MCP prompts** | 5 workflow templates: review, architecture, debug, onboard, pre-merge |
+| **Full-text search** | FTS5 search mixed with vector similarity |
+| **Local storage** | One SQLite file in `.code-review-graph/`; no outside database or cloud service |
+| **Setup check** | `code-review-graph doctor` checks every copy, MCP entry, hook and the graph, and changes nothing |
+
+## v2.4.0.1 (Current)
+- **`code-review-graph doctor`**: lists every copy on PATH with its version, the version each MCP entry and hook runs, the graph's schema, whether the graph is current with HEAD and whether the last build finished. It changes nothing, exits 1 when a check fails, and takes `--json`.
+- **Entries and hooks run the copy that ran `install`**: an older copy first on PATH no longer answers in its place. They start Python with `-P`, so a file in the repository is never loaded in place of an installed module. Run `install` again to update them.
+- **`install` writes only for the tools it finds**, and keeps a record of the files it wrote in `.code-review-graph/install-manifest.json`. `build` and reviews leave those files out until Git tracks them, so a first review shows your change, not `.mcp.json`.
+- **More calls reach the right code**: Go calls on a value with a declared type (#1262), Python calls on a value typed by a method's return annotation (#1261) and PHP classes from the Laravel container (#850). `new` in C# (#1227), JavaScript and TypeScript counts as a call to the class. A function passed by name, as in `<button onClick={handleSave}>`, gets a `REFERENCES` edge, so `dead-code` no longer lists it (#1235).
+- **More tests are found**: C# tests marked `[Fact]`, `[Theory]`, `[TestMethod]`, `[DataTestMethod]`, `[TestCase]` or `[TestCaseSource]` (#1223), and code a test calls from an inline arrow callback (#1236). Java records are indexed as classes.
+- **Large builds use far less memory**: files go to the parse workers in chunks of up to 20, so the parsed files waiting to be written no longer grow with the size of the repository (#1232).
+- **Clearer CLI**: `detect-changes --brief` lists the top three things to review with their risk, callers and tests; a mistyped command suggests the right one; the banner lists every command in groups. `serve --multi-repo` works over stdio (#311).
+- **Stricter defaults**: `serve --http` on a host that is not localhost needs `--allow-remote`, MCP tool calls can no longer choose the local embedding model, and a tool call's `repo_root` cannot be your home folder. See the CHANGELOG's *Upgrade notes*.
+- **Same schema, 15**: nothing migrates, and VS Code extension 0.4.0 still reads the graph. Run `build` once to pick up the parse fixes. This is the first release since 2.2.3.1 with four numbers; pip, pipx and uv put it after 2.4.0 and before 2.4.1.
+- **To upgrade**: run `install` again, then `build` once. See [Upgrading](USAGE.md#upgrading).
+
+## v2.4.0
 - **Two new platforms, 18 in all**: `install --platform mimo` for MiMo Code (#688) and `install --platform dsh` for DeepSeek Harness (#1101). Install keeps the comments and other entries in their config files, and `uninstall` takes the entry out again.
 - **More file types**: HTML pages (inline scripts, `<script src>` imports, `onclick` calls), XSLT stylesheets, Liquid templates, JSON and plain YAML (key paths and value types, never values), Oracle PL/SQL, Robot Framework, and `.cjs` and `.kts` files, which every build used to skip. Translation files keep only a file node, so they no longer flood the graph.
 - **Calls the graph could not check no longer look real**: an edge never keeps a qualified name that has no node (#984), and `CALLS`, `REFERENCES` and `TESTED_BY` edges carry a `confidence_tier` (`EXTRACTED`, `INFERRED`, `AMBIGUOUS` or `UNRESOLVED`). On ripgrep, 729 invented call targets went to 0. `callers_of`, `callees_of` and `references_to` say when part of an answer is only name matches.
@@ -14,6 +64,8 @@ Release highlights by version. The full changelog is in [CHANGELOG.md](../CHANGE
 - **One write at a time**: `build`, `update`, `postprocess`, `forget`, `embed` and `watch` share a per-repository write lock. A second writer exits `75`, or waits with `--wait`, instead of repeating the work, and a watcher keeps its changes and tries again.
 - **Smaller graphs**: schema v15 drops three tables nothing read and three covered indexes; a new graph of this repository is 17% smaller. Schema 13 → 15 runs on first open, rolling back needs a rebuild, and VS Code extension 0.4.0 is needed for v15. See the CHANGELOG's *Upgrade notes*.
 - **New opt-in settings**: Jedi enrichment (`--enrich`), the steering hook (`install --steering`), `install --gitignore`, `--follow-symlinks`, a local context-savings log (`CRG_CONTEXT_HISTORY=1`), a vector cache (`CRG_VECTOR_CACHE=1`), `serve --http --multi-repo`, `serve --multi-worktree` and the Action's `details` input. All are off by default.
+- **Run from a container**: a `Dockerfile` for Docker and Podman. Mount the repository at `/workspace`; the graph stays in that repository. No image is published. See [Run with Docker or Podman](USAGE.md#run-with-docker-or-podman).
+- **More answers from the graph**: `impact --detail-level compact` and `get_impact_radius_tool(detail_level="compact")` give ranked file paths and counts, capped by `max_files`, and list changed files with no nodes in `unmatched_files`; `get_knowledge_gaps_tool` reports `import_cycles`; static Laravel routes give `Endpoint` nodes and `HANDLES` edges; Spring AOP advice reaches its targets, with new `advises` and `advised_by` query patterns; read-only tools carry `readOnlyHint`; Codex gets a global skill with a read-only CLI fallback.
 
 ## v2.3.9
 - **Go and Ruby imports resolve into the repository**: Go reads the module path from the nearest `go.mod` and maps an in-repo import to the package directory it names; Ruby resolves `require_relative` against the requiring file and `require`, `load`, `autoload` and `require_all` against the repository's load roots. `importers_of` for cli/cli's `pkg/iostreams/color.go` goes from 0 to 424. A package or directory target is one edge tagged `extra.import_scope` that the read path expands, so the edge count tracks import statements rather than imports times package size. Binding these imports costs build time and disk on every repository measured; the CHANGELOG records the numbers.
@@ -30,7 +82,7 @@ Release highlights by version. The full changelog is in [CHANGELOG.md](../CHANGE
 - **Registry-scoped cross-repo search**: `cross_repo_search_tool` takes `repos`, a list of registry aliases or folder names, and reports names that matched nothing in `unknown` and ambiguous ones in `ambiguous`.
 - **Automatic `staging` → `testing` promotion**: `.github/workflows/auto-promote.yml` opens and merges the promotion pull request once a day when every required check is green. Promotion to `main` is never automatic. Removed after 2.3.9: a person now reviews and merges every promotion.
 
-## v2.3.8
+## v2.3.6 to v2.3.8
 - **Bounded MCP responses**: #849 found `get_affected_flows` returning ~247k tokens inside a workflow documented as "5 tool calls, 800 tokens total". A sweep of the other 29 tools found the same bug in ten more places: `list_communities` returned 206k tokens with default arguments, `get_community` 134k, `get_architecture_overview` 625k in standard mode. All are now capped under one contract: `total` (or a per-list `*_total`) reports the untruncated count, `truncated` marks a cut, and the summary says how many of how many are shown. Cap parameters reject values below 1 and reject booleans. `detail_level="minimal"` was added to the analysis and refactor tools. `tests/test_token_budget.py` pins the per-tool budget table so a removed cap fails CI. Four query tools (`get_impact_radius`, `find_large_functions`, `traverse_graph`, `semantic_search_nodes`) were still unbounded in the worst case (#888). After 2.3.9, `find_large_functions`, `traverse_graph` and `semantic_search_nodes` got hard ceilings and `CRG_MAX_IMPACT_NODES` reaches `get_impact_radius` (#895). See [COMMANDS.md](COMMANDS.md#result-bounds).
 - **Framework-aware PHP parsing**: traits, enums, object creation and base clauses are indexed. Composer PSR-4 resolution is longest-prefix, multi-directory, cached and bounded to the repository. Blade references ignore comments and escaped directives. Laravel Route and Eloquent edges require explicit framework, import or receiver evidence.
 - **Custom languages without forking**: a `.code-review-graph/languages.toml` file indexes any grammar shipped by tree-sitter-language-pack (extension map plus node-type lists, validated and capped). Built-in languages always win. See [CUSTOM_LANGUAGES.md](CUSTOM_LANGUAGES.md).
@@ -38,7 +90,7 @@ Release highlights by version. The full changelog is in [CHANGELOG.md](../CHANGE
 - **`agent_baseline` eval benchmark**: compares graph queries with a grep-and-read-top-3 agent baseline instead of the whole-corpus baseline. Wired into all six pinned eval configs.
 - **Co-change ground truth for `impact_accuracy`**: predictions are also graded against the files co-changed in the same commit. The graph-derived metric is labelled "circular (upper bound)".
 - **Weekly eval CI**: `.github/workflows/eval.yml` runs a report-only cron on the two smallest pinned configs and uploads CSV artifacts with a job summary.
-- **docs/FAQ.md**: comparison with LSP, RAG, grep and adjacent tools; when not to use it; verification steps; monorepo, worktree and registry guidance.
+- **docs/FAQ.md**: comparison with LSP, RAG and grep; when not to use it; verification steps; monorepo, worktree and registry guidance.
 - **Contribution scaffolding**: issue forms (bug, feature, platform), a PR template mirroring the CONTRIBUTING checklist, and dependabot config for pip and GitHub Actions.
 - **Windows fixes**: `daemon status` no longer fails with WinError 87 (#511). CLI `detect-changes` maps diff paths to absolute native paths, so it no longer reports 0 functions (#528).
 - **Provider-name validation**: an unknown embedding provider raises an error listing the valid names instead of falling back to the local model.
@@ -48,7 +100,7 @@ Release highlights by version. The full changelog is in [CHANGELOG.md](../CHANGE
 
 ## v2.3.5
 - **Token Savings panel**: `detect-changes --brief` and the new `update --brief` print a boxed panel with the full-context baseline, graph response size, saved tokens, percentage, and a per-category breakdown (Functions / Tests / Risk / Other) that sums to the graph response size.
-- **`--verify` flag**: adds a `Verified (tiktoken)` row computed with OpenAI's `cl100k_base` tokenizer. Calibration across 222 files put the aggregate estimate within about 1% of real tokens; see [REPRODUCING.md](REPRODUCING.md#calibration-result-committed).
+- **`--verify` flag**: adds a `Verified (tiktoken)` row computed with OpenAI's `cl100k_base` tokenizer. Calibration across 222 files put the aggregate estimate within about 1% of real tokens; see [REPRODUCING.md](REPRODUCING.md#calibration-table).
 - **`update --brief`**: incremental update plus the risk panel in one command. `detect-changes --brief` is read-only against the existing graph; use `update --brief` when the graph may be stale (after a rebase or a large change set).
 - **`embed` CLI subcommand**: embedding generation from the shell. Previously reachable only over MCP.
 - **Deterministic eval pipeline**: all 6 eval configs pin upstream SHAs, `eval/runner.py` uses full clones with explicit `returncode` checks, and Leiden runs with a fixed seed (`CRG_LEIDEN_SEED=42`).
@@ -103,7 +155,6 @@ Release highlights by version. The full changelog is in [CHANGELOG.md](../CHANGE
 - **Visualisation XSS hardening**: `</` escaped to `<\/` in JSON serialisation.
 - **CLI error handling**: broad `except` split into specific handlers.
 - **Git timeout**: configurable through `CRG_GIT_TIMEOUT` (build, update, watch).
-- **Change-discovery timeout**: `CRG_DISCOVERY_TIMEOUT` bounds each Git command run to work out what changed when no file list was supplied; 5 seconds by default, or `CRG_GIT_TIMEOUT` when that is set explicitly. Exhausting it is reported as an error, never as "no changes".
 - **Governance files**: CONTRIBUTING.md, SECURITY.md, CODE_OF_CONDUCT.md.
 
 ## v1.8.2
@@ -130,13 +181,13 @@ Release highlights by version. The full changelog is in [CHANGELOG.md](../CHANGE
 - **C/C++ support**: classes, functions, imports, calls, inheritance.
 - **Name extraction fixes**: Kotlin, Swift (`simple_identifier`), Ruby (`constant`).
 - **Performance**: NetworkX graph caching, batch edge queries, chunked embedding search, git subprocess timeouts.
-- **CI hardening**: coverage enforcement, bandit security scan, mypy type checking.
+- **CI hardening**: coverage enforcement, bandit scan, mypy type checking.
 - **Accessibility**: ARIA labels in the D3.js visualisation.
 
 ## v1.5.3
 - **No git required**: `build`, `status`, `visualize` and `watch` work on any directory.
 - **File organisation**: generated files moved into `.code-review-graph/` (auto-created `.gitignore`, legacy migration).
-- **Visualisation density**: starts collapsed (File nodes only), search bar, clickable edge type toggles, scale-aware layout for large graphs.
+- **Visualisation density**: past 2,000 nodes the page starts collapsed (File nodes only); search bar, clickable edge type toggles, scale-aware layout for large graphs.
 
 ## v1.4.0
 - **`init` command**: automatic `.mcp.json` setup for Claude Code.

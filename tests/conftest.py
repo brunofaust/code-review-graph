@@ -1,10 +1,9 @@
 """Shared test fixtures.
 
-Keeps code-review-graph's own per-user state out of the developer's real
-home directory. Scoped deliberately: the editor-integration installers in
-``skills.py`` write to other user-level locations (``~/.codex``,
-``~/.cursor``, ``~/.config/opencode``) that are outside CRG state and are
-not covered here — those tests patch ``Path.home()`` themselves.
+Keeps code-review-graph's own per-user state, and every user-level config
+the installers in ``skills.py`` write (``~/.codex``, ``~/.cursor``,
+``~/.config/opencode`` and the rest), out of the developer's real home
+directory: each test runs with a temporary home.
 """
 
 from __future__ import annotations
@@ -12,6 +11,7 @@ from __future__ import annotations
 import importlib
 import os
 import pkgutil
+from pathlib import Path
 
 import pytest
 
@@ -63,9 +63,30 @@ def isolated_crg_home(tmp_path_factory, monkeypatch):
     # the developer's real patch layer. Pin it here, exactly as the Hermes
     # variable above.
     monkeypatch.setenv("DSH_HOME", str(tmp_path_factory.mktemp("dsh-home")))
+    # The OpenCode plugin and MiMo config follow ``XDG_CONFIG_HOME`` over a
+    # patched ``Path.home()``, so a developer's own setting must not leak in.
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     # A developer who records their own context history (#813) must not
     # have the suite append lines to every scratch repository it builds.
     monkeypatch.delenv("CRG_CONTEXT_HISTORY", raising=False)
+    # The installers write user-level configs under the home directory
+    # (``~/.codex``, ``~/.continue``, ``~/.qwen`` and more). Point the home
+    # at a temp directory, so a test that forgets to patch ``Path.home()``
+    # writes there and not into the real one (crg-2lp). ``Path.home()``
+    # reads ``HOME`` on POSIX and ``USERPROFILE`` on Windows.
+    user_home = tmp_path_factory.mktemp("user-home")
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("USERPROFILE", str(user_home))
+    # These win over the home when set, so clear them: the folders they
+    # name then follow the temp home too.
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "MIMOCODE_HOME", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    # Git reads its global config from the home as well. Give the temp one
+    # an identity, so a test commit works the same on every machine.
+    (user_home / ".gitconfig").write_text(
+        "[user]\n\tname = CRG Test\n\temail = crg-test@example.com\n",
+        encoding="utf-8",
+    )
     return home
 
 
@@ -88,6 +109,13 @@ _OPT_IN_ENV_OVERRIDES = {"packaging": "CRG_RUN_PACKAGING_TESTS"}
 
 
 def pytest_configure(config):
+    # tree-sitter-language-pack 1.x and 2.x download each grammar into a cache
+    # under the home folder. ``isolated_crg_home`` gives every test a new home,
+    # so without one fixed folder every test would download its grammars again.
+    os.environ.setdefault(
+        "TREE_SITTER_LANGUAGE_PACK_CACHE_DIR",
+        str(Path.home() / ".cache" / "tree-sitter-language-pack"),
+    )
     # Parent runners (e.g. CLI wrappers) may inject GIT_CONFIG_* variables
     # (such as diff.external="" or empty core.hooksPath) that break subprocess
     # Git invocations in test fixtures.

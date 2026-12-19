@@ -54,7 +54,8 @@ def _cycles(root: Path) -> list[dict]:
 
 
 def _import_edges(path: Path) -> list[EdgeInfo]:
-    _, edges = CodeParser().parse_file(path)
+    # The fork reads a tsconfig only inside an explicit repository root.
+    _, edges = CodeParser(path.parent).parse_file(path)
     return [edge for edge in edges if edge.kind == "IMPORTS_FROM"]
 
 
