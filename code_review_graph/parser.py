@@ -2896,6 +2896,9 @@ _DOC_COMMENT_NODE_TYPES = frozenset({
     "block_comment",
     "line_comment",
     "doc_comment",
+    # Rust in tree-sitter-language-pack 2.x.
+    "line_outer_doc_comment",
+    "block_outer_doc_comment",
 })
 _DOC_COMMENT_SKIP_TYPES = frozenset({"attribute_item", "decorator"})
 _DOC_COMMENT_WRAPPER_TYPES = frozenset({
@@ -17522,6 +17525,7 @@ class CodeParser:
             expression = named[0]
         if expression.type not in (
             "string",
+            "docstring",  # tree-sitter-language-pack 2.x
             "concatenated_string",
             "parenthesized_expression",
         ):
@@ -17564,6 +17568,15 @@ class CodeParser:
         siblings: list = []
         current_line = anchor.start_point[0]
         sibling = anchor.prev_sibling
+        if language == "rust":
+            # Pack 2.x keeps an item's outer docs and attributes in its own
+            # leading ``attributes`` child instead of beside the item.
+            attributes = next(
+                (c for c in node.children if c.type == "attributes"), None,
+            )
+            if attributes is not None and attributes.children:
+                sibling = attributes.children[-1]
+                current_line = attributes.end_point[0] + 1
         while sibling is not None:
             if sibling.end_point[0] < current_line - 1:
                 break
@@ -17731,7 +17744,8 @@ class CodeParser:
                 extra["java_kind"] = "interface"
             else:
                 extra["java_kind"] = "abstract" if any(
-                    grandchild.type == "abstract"
+                    # Pack 2.x wraps the keyword in a ``modifier`` node.
+                    grandchild.text == b"abstract"
                     for modifier in child.children if modifier.type == "modifiers"
                     for grandchild in modifier.children
                 ) else "concrete"
